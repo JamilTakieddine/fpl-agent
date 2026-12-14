@@ -17,7 +17,7 @@ from fpl_agent.data.injuries import as_of, first_kickoffs
 from fpl_agent.data.kalshi import KalshiClient
 from fpl_agent.data.lineups import history_events, predict_all, window_events
 from fpl_agent.data.models import Bootstrap, EventLive, Fixture
-from fpl_agent.data.odds import load_odds
+from fpl_agent.data.odds import load_odds_or_none
 from fpl_agent.data.odds_store import FileOddsStore, OddsStore, usable_saved_odds
 from fpl_agent.data.snapshots import FileSnapshotStore, FlagSnapshot, SnapshotStore
 from fpl_agent.model.gameweek import GameweekSimulation, simulate_gameweek
@@ -66,7 +66,7 @@ def simulate_next(
     predictions = predict_all(boot.elements, cal, lives, event, snaps)
 
     gw_fixtures = list(cal.get(event).fixtures)
-    odds, _ = load_odds(KalshiClient(client.http), gw_fixtures, boot)
+    odds = load_odds_or_none(KalshiClient(client.http), gw_fixtures, boot)
     odds_saved = odds_store or FileOddsStore(settings.odds_dir)
     saved = usable_saved_odds(odds_saved.load(event), gw_fixtures)
     sim = simulate_gameweek(
@@ -91,7 +91,7 @@ def simulate_ahead(
     boot, cal = nxt.bootstrap, nxt.calendar
     events = [gw for gw in range(nxt.event + 1, nxt.event + weeks) if gw in cal.gameweeks]
     fixtures = [f for gw in events for f in cal.get(gw).fixtures]
-    odds, _ = load_odds(KalshiClient(client.http), fixtures, boot)
+    odds = load_odds_or_none(KalshiClient(client.http), fixtures, boot)
     out = {}
     for gw in events:
         week = cal.get(gw)

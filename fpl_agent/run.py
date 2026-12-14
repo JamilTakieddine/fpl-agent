@@ -39,7 +39,8 @@ from fpl_agent.config import Settings, load_settings
 from fpl_agent.data.calendar import build_calendar, next_deadline
 from fpl_agent.data.client import FplClient, make_session
 from fpl_agent.data.kalshi import KalshiClient
-from fpl_agent.data.odds import load_odds
+from fpl_agent.data.models import MyTeam
+from fpl_agent.data.odds import load_odds_or_none
 from fpl_agent.data.odds_store import record_odds
 from fpl_agent.data.snapshots import record_snapshot
 from fpl_agent.notify import Mailer, mailer_from_env
@@ -48,7 +49,7 @@ from fpl_agent.report import TEST_PREFIX
 from fpl_agent.report import body as report_body
 from fpl_agent.report import subject as report_subject
 from fpl_agent.stores import cloud_config, token_guard, token_store
-from fpl_agent.submit import hits_allowed, live_mode
+from fpl_agent.submit import ACTIVE, hits_allowed, live_mode
 
 REGION_ENV = "FPL_REGION"
 LOCK_ATTEMPTS = 6  # about 3 minutes: a local command finishing, then this run goes ahead
@@ -65,9 +66,24 @@ def record(client: FplClient, snapshots: BucketSnapshotStore, odds: BucketOddsSt
     event = upcoming[0]
     record_snapshot(snapshots, boot, event, now)
     gw_fixtures = list(build_calendar(boot, client.fixtures()).get(event).fixtures)
-    priced, _ = load_odds(KalshiClient(client.http), gw_fixtures, boot)
+    priced = load_odds_or_none(KalshiClient(client.http), gw_fixtures, boot)
     updated = record_odds(odds, event, priced, gw_fixtures, now)
     return f"GW{event}: snapshot saved, odds for {updated}/{len(gw_fixtures)} fixtures"
+
+
+STOOD_IN = "Save run missed, the final run did its work · "
+
+
+def stands_in(save_record: str | None, team: MyTeam) -> bool:
+    """Whether the final run does the save run's work (transfers and chips, D57): the save run
+    left no record AND nothing was done this gameweek (no transfer made, no chip active). If the
+    save run made transfers or played a chip before failing, the final run only re-saves the
+    lineup as usual: transfers are never made twice. Without this, a save run lost in GW18 or
+    GW19 would forfeit an expiring chip."""
+    if save_record is not None:
+        return False
+    nothing_done = team.transfers.made == 0 and team.transfers.limit is not None
+    return nothing_done and not any(c.status_for_entry in ACTIVE for c in team.chips)
 
 
 def email_subject(mode: str, result: RunResult, live: bool) -> str | None:
@@ -116,8 +132,14 @@ def gameweek_work(
     odds: BucketOddsStore,
     bucket: GcsBucket,
 ) -> int:
-    client.my_team(settings.entry_id)  # refreshes the token if needed, proving the login
+    team = client.my_team(settings.entry_id)  # refreshes the token if needed, proving the login
     note = record(client, snapshots, odds)
+    stood_in = False
+    if mode == "final":
+        upcoming = next_deadline(client.bootstrap(), datetime.now(UTC))
+        if upcoming is not None and stands_in(bucket.read(saved_record(upcoming[0])), team):
+            print("final: no record of this gameweek's save run, nothing done yet: doing its work")
+            mode, stood_in = "save", True
     if mode == "check":
         print(f"check: login OK; {note}")
         upcoming = next_deadline(client.bootstrap(), datetime.now(UTC))
@@ -141,16 +163,20 @@ def gameweek_work(
     print(out.getvalue())
     if result is None:
         return 0
+    if mode == "save" and result.saved is not None and result.saved.sent:
+        # The watchdog's proof that this gameweek's save run happened (D42). Written before the
+        # email, so a Gmail failure can't make a save that worked look missing (D57).
+        proof = {"event": result.event, "at": datetime.now(UTC).isoformat()}
+        proof["verified"] = result.saved.verified
+        proof["stood_in"] = stood_in
+        bucket.write(saved_record(result.event), json.dumps(proof))
     subject = email_subject(mode, result, live)
     if subject:
+        if stood_in:
+            subject = f"{STOOD_IN}{subject}"
         text = email_body(result, out.getvalue(), ZoneInfo(settings.timezone), "FAILED" in subject)
         print(f"--- email ---\n{subject}\n\n{text}")
         mailer.send(subject, text)
-    if mode == "save" and result.saved is not None and result.saved.sent:
-        # The watchdog's proof that this gameweek's save run happened (D42).
-        proof = {"event": result.event, "at": datetime.now(UTC).isoformat()}
-        proof["verified"] = result.saved.verified
-        bucket.write(saved_record(result.event), json.dumps(proof))
     return 1 if subject and "FAILED" in subject else 0
 
 

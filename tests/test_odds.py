@@ -18,6 +18,7 @@ from fpl_agent.data.odds import (
     dc_outcome_probs,
     dc_rho,
     fpl_team_ids,
+    load_odds_or_none,
     outcome_probs,
     p_over,
     score_matrix,
@@ -230,6 +231,19 @@ def test_client_follows_cursor_pagination() -> None:
     markets = KalshiClient(http).open_match_markets()
     assert len(markets) == 2 * len(page["markets"])
     assert len(http.calls) == 2
+
+
+def test_kalshi_outage_means_no_live_odds_not_a_failed_run(bootstrap_json: Any) -> None:
+    """D58: Kalshi down (a 503 after the session's retries) or returning junk must not stop a
+    gameweek run; the simulation falls back to saved odds / xG ratings."""
+    boot = Bootstrap.model_validate(bootstrap_json)
+    base = f"{KALSHI_API}/markets?series_ticker=KXEPLGAME&status=open&limit=200"
+    logged: list[str] = []
+    down = KalshiClient(FakeSession(routes={base: FakeResponse(status_code=503)}))
+    assert load_odds_or_none(down, [], boot, log=logged.append) == {}
+    junk = KalshiClient(FakeSession(routes={base: FakeResponse(body={"oops": 1})}))
+    assert load_odds_or_none(junk, [], boot, log=logged.append) == {}
+    assert len(logged) == 2 and all("Kalshi odds unavailable" in m for m in logged)
 
 
 # --- total-goals market ----------------------------------------------------------------------

@@ -77,6 +77,7 @@ from fpl_agent.submit import (
     TRANSFER_CHIPS,
     SubmitResult,
     active_team_chip,
+    active_transfer_chip,
     free_transfers,
     lineup_payload,
     submit_lineup,
@@ -225,6 +226,20 @@ def apply_moves(
     return team.model_copy(update={"picks": picks, "transfers": transfers})
 
 
+def guarded(
+    say: Callable[..., None], plan: Callable[[], Advice | None]
+) -> tuple[Advice | None, str | None]:
+    """The transfer plan, or (None, why) if planning crashed (D58): a planning failure costs this
+    week's transfers and chips, never the lineup. The why becomes the run's transfer error, so
+    the email says TRANSFERS FAILED with the details and D41's alert fires."""
+    try:
+        return plan(), None
+    except Exception as e:
+        why = f"transfer planning failed ({type(e).__name__}: {e})"
+        say(f"\nTRANSFERS SKIPPED: {why}. The lineup is still picked and saved.")
+        return None, why
+
+
 def run_gameweek(
     client: FplClient,
     settings: Settings,
@@ -270,20 +285,23 @@ def run_gameweek(
     transfer_result, transfer_error = None, None
     advice = None
     if transfers:
-        advice = plan_transfers(
-            out,
-            client,
-            nxt,
-            team,
-            positions,
-            limits,
-            opponent,
-            rec.best.p_target,
-            allow_hits=allow_hits,
-            making=make_transfers and live,
-            them=them,
-            rival=lambda gw, samples: the_opponent(
-                client, nxt, settings.h2h_league_id, settings.entry_id, limits, (gw, samples)
+        advice, transfer_error = guarded(
+            say,
+            lambda: plan_transfers(
+                out,
+                client,
+                nxt,
+                team,
+                positions,
+                limits,
+                opponent,
+                rec.best.p_target,
+                allow_hits=allow_hits,
+                making=make_transfers and live,
+                them=them,
+                rival=lambda gw, samples: the_opponent(
+                    client, nxt, settings.h2h_league_id, settings.entry_id, limits, (gw, samples)
+                ),
             ),
         )
     chip_move = transfer_chip(say, advice, positions, limits) if advice else None
@@ -514,6 +532,9 @@ def build_report(
     free_next = (
         next_free_transfers(free, used, limits, transfer_chip_name) if free is not None else None
     )
+    # A Wildcard / Free Hit the save run played is active, not available, when the final run
+    # reports: still played (GW15's update email read "no transfers · Chips: none played").
+    transfer_chip_name = transfer_chip_name or active_transfer_chip(team)
     chips, team_chip = report_chips(
         nxt.event, team, verdicts, chip_move, transfer_chip_name, play_chip
     )

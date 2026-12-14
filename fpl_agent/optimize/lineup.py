@@ -191,6 +191,7 @@ class Candidates:
             ]
             if pairs:
                 self.sheets.append((sheet, compact, pairs))
+        self.played_share = played_share
         self.count = sum(len(pairs) for _, _, pairs in self.sheets)
         self.best_expected = float(best)
         self.xis_total = len(xis)
@@ -205,6 +206,12 @@ class Candidates:
             wearer = np.where(played[c], pts[c], np.where(played[v], pts[v], 0))
             self._bonus[(captain, vice)] = wearer.astype(np.int64)
         return self._bonus[(captain, vice)]
+
+    def starters_playing(self, lineup: Lineup) -> float:
+        """How many of the XI play, on average: the last tie-break (D59). Starting a player who
+        won't play ties exactly with starting his substitute (the auto-sub brings him on), and
+        without it the tie went to the non-player in every test squad (Q19, E.Le Fée in GW14)."""
+        return float(self.played_share[[self.row[p] for p in lineup.starters]].sum())
 
     def __len__(self) -> int:
         return self.count
@@ -274,31 +281,33 @@ def recommend(
 
     Same rule as `select`, streamed in two passes so no candidate matrix is ever held: pass 1
     finds each buffer's best chance (and keeps that lineup's hits), pass 2 picks, among the
-    lineups tied with it, the one with the most expected points."""
+    lineups tied with it, the one with the most expected points (then the higher chance, then
+    the XI whose starters play most: D59)."""
     cands = candidates(sims, positions, limits, guard)
     buffers = sorted({*BUFFER_TABLE, buffer})
 
     top_p = dict.fromkeys(buffers, -1.0)
     top_hits: dict[int, NDArray[np.bool_]] = {}
-    most: tuple[tuple[float, float], Choice] | None = None
+    most: tuple[tuple[float, float, float], Choice] | None = None
     for lineup, pts in cands:
         margin = pts - opponent
         for b in buffers:
             hits = margin >= b
             if hits.mean() > top_p[b]:
                 top_p[b], top_hits[b] = float(hits.mean()), hits
-        key = (float(pts.mean()), float((margin >= buffer).mean()))
+        playing = cands.starters_playing(lineup)
+        key = (float(pts.mean()), float((margin >= buffer).mean()), playing)
         if most is None or key > most[0]:
             most = (key, summarize(lineup, pts, opponent, buffer))
 
-    chosen: dict[int, tuple[tuple[float, float], Choice]] = {}
+    chosen: dict[int, tuple[tuple[float, float, float], Choice]] = {}
     for lineup, pts in cands:
         margin = pts - opponent
         for b in buffers:
             hits = margin >= b
             if not tied_with(hits, top_hits[b]):
                 continue
-            key = (float(pts.mean()), float(hits.mean()))
+            key = (float(pts.mean()), float(hits.mean()), cands.starters_playing(lineup))
             if b not in chosen or key > chosen[b][0]:
                 chosen[b] = (key, summarize(lineup, pts, opponent, b))
 

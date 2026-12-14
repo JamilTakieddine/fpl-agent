@@ -14,8 +14,10 @@ from fpl_agent import run as run_mod
 from fpl_agent.agent import RunResult
 from fpl_agent.cloud.schedule import MODES, Trigger, cron, next_runs
 from fpl_agent.cloud.watchdog import assess, run_watchdog, saved_record
+from fpl_agent.data.models import MyTeam
 from fpl_agent.optimize.rules import Lineup
 from fpl_agent.submit import SubmitResult
+from tests.conftest import load_fixture
 
 GW7 = datetime(2026, 10, 17, 10, 0, tzinfo=UTC)
 GW8 = datetime(2026, 10, 23, 17, 30, tzinfo=UTC)
@@ -144,14 +146,24 @@ def test_only_a_live_save_leaves_the_saved_record(monkeypatch: pytest.MonkeyPatc
     dry run or another mode (the watchdog's proof that the save happened)."""
 
     class Bucket:
-        def __init__(self) -> None:
+        def __init__(self, saved: str | None = '{"event": 7}') -> None:
             self.written: dict[str, str] = {}
+            self.saved = saved
 
         def write(self, name: str, text: str) -> None:
             self.written[name] = text
 
+        def read(self, name: str) -> str | None:
+            return self.saved
+
+    raw = load_fixture("my_team")
+    untouched = MyTeam.model_validate({**raw, "transfers": {**raw["transfers"], "made": 0}})
+
     class Client:
-        def my_team(self, entry: int) -> None:
+        def my_team(self, entry: int) -> MyTeam:
+            return untouched
+
+        def bootstrap(self) -> None:
             return None
 
     def outcome(sent: bool) -> RunResult:
@@ -162,6 +174,7 @@ def test_only_a_live_save_leaves_the_saved_record(monkeypatch: pytest.MonkeyPatc
     settings: Any = SimpleNamespace(entry_id=1, timezone="UTC")
     stores: Any = None  # the snapshot/odds recording is replaced below
     monkeypatch.setattr(run_mod, "record", lambda *a: "recorded")
+    monkeypatch.setattr(run_mod, "next_deadline", lambda *a: (7, GW7))
     for mode, sent, expect in (
         ("save", True, True),
         ("save", False, False),
@@ -174,3 +187,20 @@ def test_only_a_live_save_leaves_the_saved_record(monkeypatch: pytest.MonkeyPatc
         )
         assert code == 0
         assert (saved_record(7) in bucket.written) is expect, (mode, sent)
+
+    # D57: the save run left no record and nothing was done: the final run does its work (makes
+    # transfers, plays chips), leaves the record, and says so in the email's subject.
+    seen: dict[str, Any] = {}
+
+    def as_save(*a: Any, **k: Any) -> RunResult:
+        seen.update(k)
+        return outcome(True)
+
+    monkeypatch.setattr(run_mod, "run_gameweek", as_save)
+    mailer, bucket = FakeMailer(), Bucket(saved=None)
+    assert (
+        run_mod.gameweek_work("final", client, settings, mailer, True, stores, stores, bucket) == 0
+    )
+    assert seen["make_transfers"] and seen["transfers"]
+    assert '"stood_in": true' in bucket.written[saved_record(7)]
+    assert mailer.sent[0][0].startswith(run_mod.STOOD_IN)

@@ -15,7 +15,7 @@ from fpl_agent.optimize.rules import Lineup, SquadPlayer
 from fpl_agent.optimize.transfers import Move
 from fpl_agent.report import Captaincy, ChipVerdict, GameweekReport, Transfer, body, subject
 from fpl_agent.run import email_body, email_subject
-from fpl_agent.submit import SubmitResult
+from fpl_agent.submit import SubmitResult, active_team_chip, active_transfer_chip
 from tests.conftest import load_fixture
 
 NEW_YORK = ZoneInfo("America/New_York")
@@ -142,6 +142,27 @@ def test_a_chip_an_earlier_run_played_still_reads_as_played() -> None:
     assert "Triple Captain" in subject(final)
     untouched = MyTeam.model_validate(load_fixture("my_team"))
     assert report_chips(10, untouched, [], None, None, None)[1] is None  # nothing active
+
+
+def test_a_free_hit_an_earlier_run_played_still_reads_as_played() -> None:
+    """GW15: the save run played the Free Hit; the final run's update email said "no transfers
+    · Chips: none played" (0997139 only covered Triple Captain and Bench Boost)."""
+    raw = load_fixture("my_team")
+    for c in raw["chips"]:
+        if c["name"] == "freehit":
+            c["status_for_entry"] = "active"
+    raw["transfers"]["limit"] = None  # unlimited while it's active
+    team = MyTeam.model_validate(raw)
+    earlier = active_transfer_chip(team)
+    assert earlier == "freehit" and active_team_chip(team) is None
+    chips, team_chip = report_chips(15, team, [], None, earlier, None)
+    assert team_chip is None and [v.chip for v in chips if v.played] == ["freehit"]
+    final = replace(GW8, transfers=(), transfer_chip=earlier, chips=chips, update="start Groß")
+    text = body(final, NEW_YORK)
+    assert "Free Hit: already played this gameweek; its squad stands" in text
+    assert "Transfers: none this week" not in text and "Chips: none played" not in text
+    assert subject(final).startswith("FPL GW8 update: Free Hit active · ")
+    assert active_transfer_chip(MyTeam.model_validate(load_fixture("my_team"))) is None
 
 
 def test_a_test_run_applies_transfers_to_a_copy_of_the_team() -> None:

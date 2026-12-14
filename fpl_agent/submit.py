@@ -95,11 +95,24 @@ TEAM_CHIPS = ("bboost", "3xc")  # played through /my-team/
 TRANSFER_CHIPS = ("wildcard", "freehit")  # played through /transfers/ (D37, D39)
 
 
+ACTIVE = ("active", "proposed")  # a chip's status_for_entry once played this gameweek
+
+
 def active_team_chip(team: MyTeam) -> str | None:
     """The Bench Boost / Triple Captain already played (or proposed) this gameweek, if any. The
     FPL website sends it back with every lineup save: saving `chip: null` would CANCEL it."""
     for c in team.chips:
-        if c.name in TEAM_CHIPS and c.status_for_entry in ("active", "proposed"):
+        if c.name in TEAM_CHIPS and c.status_for_entry in ACTIVE:
+            return c.name
+    return None
+
+
+def active_transfer_chip(team: MyTeam) -> str | None:
+    """The Wildcard / Free Hit an earlier run (or you) played this gameweek, if any. Transfers
+    are unlimited while one is active (`transfers.limit` is None), which is the sign the agent
+    relies on; the status names the chip for the email."""
+    for c in team.chips:
+        if c.name in TRANSFER_CHIPS and c.status_for_entry in ACTIVE:
             return c.name
     return None
 

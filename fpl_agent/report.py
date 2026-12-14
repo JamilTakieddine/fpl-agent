@@ -120,7 +120,9 @@ def week_ahead(w: WeekAhead) -> str:
 
 
 def subject(r: GameweekReport) -> str:
-    if r.transfer_chip:
+    if r.transfer_chip and not r.transfers:  # played by an earlier run (or by you)
+        moves = f"{CHIP_LABELS[r.transfer_chip]} active"
+    elif r.transfer_chip:
         moves = f"{CHIP_LABELS[r.transfer_chip]} ({plural(len(r.transfers), 'change')})"
     else:
         moves = plural(len(r.transfers), "transfer") if r.transfers else "no transfers"
@@ -141,7 +143,11 @@ def body(r: GameweekReport, tz: ZoneInfo) -> str:
         lines += ["", f"UPDATED WITH THE LATEST NEWS: {r.update}"]
 
     lines += ["", f"DECISIONS ({done})"]
-    if r.transfer_chip:
+    if r.transfer_chip and not r.transfers:
+        lines.append(
+            f"  {CHIP_LABELS[r.transfer_chip]}: already played this gameweek; its squad stands"
+        )
+    elif r.transfer_chip:
         lines.append(
             f"  {CHIP_LABELS[r.transfer_chip]} played: {plural(len(r.transfers), 'change')}"
         )

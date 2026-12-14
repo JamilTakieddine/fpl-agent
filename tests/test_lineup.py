@@ -19,6 +19,9 @@ from fpl_agent.optimize.scoring import (
     score_lineup,
     team_points_before_armband,
 )
+from tests.conftest import load_fixture
+from tests.test_team_chip import POINTS
+from tests.test_team_chip import POS as CHIP_POS
 
 POS: dict[int, PositionCode] = {
     **dict.fromkeys((1, 2), "GKP"),
@@ -175,3 +178,23 @@ def test_recommendation_respects_the_guard_and_reports_each_buffer(limits: Limit
     assert rec.by_buffer[3].lineup == rec.best.lineup
     assert all(c.buffer == b for b, c in rec.by_buffer.items())
     assert lineup_violations(rec.best.lineup, POS, limits) == []
+
+
+def test_a_player_who_wont_play_is_benched_not_started() -> None:
+    """D59 (Q19, E.Le Fée in GW14): starting a player who won't play ties exactly with starting
+    his substitute, and the tie used to go to the non-player in every one of these squads. Now
+    the XI whose starters play wins the tie, at no cost in points."""
+    limits = Limits.from_bootstrap(Bootstrap.model_validate(load_fixture("bootstrap")))
+    rng = np.random.default_rng(0)
+    for out in (3, 8, 11, 14):  # a defender, two midfielders, a forward
+        pts = np.array([[v] * 200 for v in POINTS.values()], dtype=np.int32)
+        pts += rng.integers(0, 3, size=pts.shape).astype(np.int32)
+        played = np.ones_like(pts, dtype=bool)
+        i = list(POINTS).index(out)
+        pts[i], played[i] = 0, False
+        rec = recommend(
+            SquadSims(tuple(POINTS), pts, played), CHIP_POS, limits, np.zeros(200, dtype=np.int64)
+        )
+        assert out not in rec.best.lineup.starters, out
+        assert out not in rec.max_expected.lineup.starters, out
+        assert rec.best.expected == rec.max_expected.expected  # nothing given up for it

@@ -353,3 +353,20 @@ def load_odds(
         bootstrap,
         kalshi.open_match_markets(TOTALS_SERIES),
     )
+
+
+def load_odds_or_none(
+    kalshi: KalshiClient,
+    fixtures: list[Fixture],
+    bootstrap: Bootstrap,
+    log: Callable[[str], None] = print,
+) -> dict[int, MatchOdds]:
+    """`load_odds`, but a Kalshi failure (down, changed API, odd data) means no live odds rather
+    than a failed run (D58): the simulation then uses the odds the check run saved, else the
+    xG ratings, as it already does for any match Kalshi doesn't price."""
+    try:
+        return load_odds(kalshi, fixtures, bootstrap)[0]
+    except Exception as e:  # an optional source must never stop a gameweek run
+        why = f"{type(e).__name__}: {e}"
+        log(f"WARNING: Kalshi odds unavailable ({why}); saved odds / xG ratings used")
+        return {}

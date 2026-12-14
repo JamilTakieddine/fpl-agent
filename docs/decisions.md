@@ -2639,7 +2639,7 @@ failed attempt's error log; not yet seen with a retry), so an email may arrive a
 
 ## D54. The planner tries each chip schedule instead of one big search
 
-*2026-12-04. Found in the chip review before the GW15-19 run-in. Built and tested; not yet deployed.*
+*2026-12-04. Found in the chip review before the GW15-19 run-in. Committed 2026-12-14, after GW15 ran on the old planner.*
 
 **Context.** From GW10 to GW13 every save run's plan was "best found in the time limit" (60 s). On GW14's inputs the
 live planner returned a plan worth 219.6 when the best is 230.7: choosing the chip weeks is what made the search slow.
@@ -2684,6 +2684,76 @@ differed by at most about 0.03 wins over six matches. It can't be back-tested: p
 
 **Known limits.** Later opponents keep today's squad, so later win chances run high. Their Free Hits and Wildcards
 aren't modelled.
+
+## D56. An expiring chip is still played only when it doesn't lose points (forcing it was rejected)
+
+*2026-12-14. From the run-in audit after GW15. The user: "at any point, I want to be winning. So if there's something
+that's making me lose, I do not want to do it."*
+
+**Context.** After GW15 the Wildcard and Bench Boost are left, both gone at the GW19 deadline, one chip a week. The
+exact check after the plan (D43) can turn the week's chip down. For an expiring chip, keeping it is worth 0 (D39),
+so the check already plays it whenever it adds points (or breaks even) and turns it down only when it loses them.
+The worry was GW18 with both chips left: turning one down leaves two chips for GW19's one slot.
+
+**Decision.** No change: a chip the check says loses points is never played, even if it then expires unused.
+
+**Why.** FPL takes no points for an unused chip; a chip is worth only what it adds in the week it's played. In GW18,
+turning down a Wildcard the check puts at −2 means normal transfers in GW18 and the better chip (Bench Boost, say
++12) in GW19: +12, against −2 + 12 = +10 for forcing it. The forfeited chip was the one worth less than nothing.
+
+**Alternative rejected.** *Force the plan's chip when the expiring chips equal the weeks left* (built, tested, then
+dropped before commit). It changes only the weeks where the chip loses points, and plays it anyway. It would win
+only if the Wildcard made the next week's Bench Boost worth more (a better bench) by more than it lost itself: the
+planner sees that link, the exact check doesn't, but it's unmeasured, and the rule can't rest on an unchecked claim.
+
+## D57. The final run does the save run's work when the save run left no trace
+
+*2026-12-14. Same audit.*
+
+**Context.** Only the save run (deadline − 60 min) makes transfers and plays chips (D37). If it fails, the watchdog
+emails you (D42) and the final run only re-saves the lineup. Over Christmas (26 Dec, 29 Dec, New Year's Day evening)
+that email may go unread, and in GW18 or GW19 a lost save run would cost an expiring chip's points (D56: an unused
+chip only costs what it would have added; here it would have added them).
+
+**Decision.** `run.stands_in`: the final run does the save run's work when there is no `runs/saved_gwNN.json` for the
+gameweek AND nothing was done this gameweek (no transfer made, no chip active, transfers not unlimited). If the save
+run made a transfer or played a chip before failing, the final run only re-saves the lineup: transfers are never made
+twice. The record now says `stood_in`, the email's subject starts "Save run missed, the final run did its work". The
+save run now writes its record before emailing, so a Gmail failure can't make a save that worked look missing.
+
+**Risk.** A save run that failed for a reason the final run meets too fails twice; the lineup the final run would
+otherwise have re-saved is then the one FPL already holds (D58 keeps the most likely causes from failing the run). The
+final run has 15 minutes; save runs take 3-5 minutes.
+
+**Alternatives rejected.** *A second save trigger at − 30 min:* another moving part that runs every week, not just
+after a failure. *Retry the save run from the watchdog:* it never logs in or writes to FPL, by design (D42).
+
+## D58. An optional source or a planning crash never stops a run
+
+*2026-12-14. Same audit.*
+
+**Context.** Every run fetches Kalshi's odds, and nothing caught a failure: Kalshi down (after the session's 3 retries)
+or a change in its API would have crashed the check, save and final runs alike, though the simulation already falls
+back to the check run's saved odds and then to xG ratings for any match Kalshi doesn't price. And `simulate_ahead`, the
+five-week forecast, ran outside the planner's error guard, so a crash there took the lineup down with the transfers.
+Neither has happened in the 30 days of logs Google keeps.
+
+**Decision.** `odds.load_odds_or_none`: a Kalshi failure is logged ("WARNING: Kalshi odds unavailable") and means no
+live odds. `agent.guarded`: a crash anywhere in transfer planning costs that week's transfers and chips, never the
+lineup; it becomes the run's transfer error, so the email says TRANSFERS FAILED with the details and D41's alert fires.
+Also fixed: the final run's email read "no transfers · Chips: none played" when the save run had played a Free Hit
+(GW15; 0997139 only covered Triple Captain and Bench Boost).
+
+## D59. A player who won't play is never named in the XI
+
+*2026-12-14. Answers Q19.*
+
+**Context.** Starting a player who won't play ties exactly with starting his substitute (the auto-sub brings him on),
+and the tie went to the earliest candidate. Rebuilt on four test squads, the non-player was named in the XI every time.
+No points are lost in the model, but if he does play a few minutes he blocks a substitute, and it reads as a mistake.
+
+**Decision.** The lineup picker's last tie-break, after expected points and win chance: the XI whose starters play
+most (`Candidates.starters_playing`). It only acts on exact ties, so it never gives up points (tested).
 
 ## Findings
 
@@ -2900,6 +2970,5 @@ Recommendation: decide at the GW20 chip review, with a steadier test than a seas
 Only one gameweek is left outside the horizon, so at most one chip can really be kept, but all are priced as if they
 could be. In GW14 the six-week comparison found no real loss. Recommendation: fix before GW33.
 
-**Q19. A player who can't play may be named in the XI.** *(2026-12-04, E.Le Fée in GW14's test run.)* Starting him with a
-strong first substitute scores the same in every simulation (the auto-sub comes on), so the tie is arbitrary. It only
-costs points if he makes a surprise appearance. Recommendation: break the tie in favour of a starter who plays.
+**Q19. A player who can't play may be named in the XI.** *(2026-12-04, E.Le Fée in GW14's test run.)* **Answered by
+D59 (2026-12-14):** ties now go to the XI whose starters play.

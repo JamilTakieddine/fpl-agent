@@ -5,11 +5,13 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 
-from fpl_agent.agent import RunResult
+from fpl_agent.agent import RunResult, guarded
 from fpl_agent.cloud.schedule import cron, next_runs, repoint
+from fpl_agent.data.models import MyTeam
 from fpl_agent.optimize.rules import Lineup
-from fpl_agent.run import email_subject
+from fpl_agent.run import email_subject, stands_in
 from fpl_agent.submit import SubmitResult
+from tests.conftest import load_fixture
 
 GW7 = datetime(2026, 10, 17, 10, 0, tzinfo=UTC)
 GW8 = datetime(2026, 10, 23, 17, 30, tzinfo=UTC)
@@ -65,3 +67,41 @@ def test_who_gets_an_email() -> None:
     failed = RunResult(7, GW7, Lineup((1,), (2,), 1, 1), True, 0.5, None, "HTTPError: 500")
     subject = email_subject("final", failed, live=True)
     assert subject is not None and "FAILED" in subject
+
+
+def test_a_planning_crash_costs_the_transfers_not_the_lineup() -> None:
+    """D58: plan_transfers crashing (e.g. a future week's data) leaves no advice and an error the
+    email reports as TRANSFERS FAILED; the run goes on to pick and save the lineup."""
+    said: list[str] = []
+
+    def boom() -> None:
+        raise KeyError(712)
+
+    advice, error = guarded(lambda *a: said.append(" ".join(map(str, a))), boom)
+    assert advice is None and error == "transfer planning failed (KeyError: 712)"
+    assert "lineup is still picked and saved" in said[0]
+    assert guarded(print, lambda: None) == (None, None)  # no plan (a chip already active): fine
+    lineup = Lineup((1,), (2,), 1, 1)
+    saved = SubmitResult(sent=True, payload={}, problems=[], verified=True)
+    failed = RunResult(7, GW7, lineup, True, 0.5, saved, None, transfer_error=error)
+    subject = email_subject("save", failed, live=True)
+    assert subject is not None and subject.startswith("FPL GW7: TRANSFERS FAILED")
+
+
+def test_the_final_run_stands_in_only_when_nothing_was_done() -> None:
+    """D57: no save-run record and an untouched team: the final run does the save run's work
+    (transfers, chips). Anything already done this gameweek: lineup only, never twice."""
+    raw = load_fixture("my_team")
+    raw["transfers"]["made"] = 0
+    fresh = MyTeam.model_validate(raw)
+    assert stands_in(None, fresh)
+    assert not stands_in('{"event": 18}', fresh)  # the save run happened
+    made = MyTeam.model_validate({**raw, "transfers": {**raw["transfers"], "made": 1}})
+    assert not stands_in(None, made)  # it made a transfer, then failed: no second round
+    unlimited = MyTeam.model_validate({**raw, "transfers": {**raw["transfers"], "limit": None}})
+    assert not stands_in(None, unlimited)  # a Wildcard / Free Hit is on
+    for chip in ("bboost", "wildcard"):
+        chips = [
+            {**c, "status_for_entry": "active"} if c["name"] == chip else c for c in raw["chips"]
+        ]
+        assert not stands_in(None, MyTeam.model_validate({**raw, "chips": chips}))
