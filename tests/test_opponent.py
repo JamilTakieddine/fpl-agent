@@ -8,7 +8,13 @@ from typing import Any
 import pytest
 
 from fpl_agent.data.client import API, FplClient
-from fpl_agent.data.models import ChipDefinition, ChipPlay, EntryPicks, H2HMatch
+from fpl_agent.data.models import (
+    AutomaticSub,
+    ChipDefinition,
+    ChipPlay,
+    EntryPicks,
+    H2HMatch,
+)
 from fpl_agent.data.opponent import (
     captain_history,
     chips_remaining,
@@ -16,6 +22,7 @@ from fpl_agent.data.opponent import (
     find_opponent,
     history_events,
     load_opponent,
+    still_playing,
 )
 from tests.conftest import FakeResponse, FakeSession, load_fixture
 
@@ -169,3 +176,26 @@ def test_h2h_matches_follows_pagination() -> None:
     )
     result = FplClient(http).h2h_matches(LEAGUE, 6)
     assert len(result) == 2 * len(page["results"])
+
+
+def test_a_manager_who_changes_nothing_has_stopped_playing() -> None:
+    base = EntryPicks.model_validate(load_fixture("opp_picks")).model_copy(
+        update={"active_chip": None, "automatic_subs": []}
+    )
+    weeks = dict.fromkeys(range(9, 14), base)
+    assert not still_playing(weeks, {})
+    assert still_playing(weeks, {12: 1})  # a transfer
+    assert still_playing({**weeks, 12: base.model_copy(update={"active_chip": "3xc"})}, {})
+    other = [p.model_copy(update={"is_captain": p.position == 11}) for p in base.picks]
+    assert still_playing({**weeks, 13: base.model_copy(update={"picks": other})}, {})
+    assert still_playing({12: base, 13: base}, {})  # too few weeks to tell
+
+    # FPL's auto-sub swaps a starter and a substitute in the picks: not the manager's doing.
+    swap = {11: 13, 13: 11}
+    moved = [
+        p.model_copy(update={"position": swap.get(p.position, p.position)}) for p in base.picks
+    ]
+    by_position = {p.position: p.element for p in base.picks}
+    sub = AutomaticSub(element_in=by_position[13], element_out=by_position[11])
+    after = base.model_copy(update={"picks": moved, "automatic_subs": [sub]})
+    assert not still_playing({**weeks, 13: after}, {})

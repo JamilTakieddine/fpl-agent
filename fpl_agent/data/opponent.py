@@ -11,11 +11,13 @@ the only function that touches the network. See docs/decisions.md (D11).
 
 from __future__ import annotations
 
+import itertools
 from dataclasses import dataclass
 
 from fpl_agent.data.client import FplClient
 from fpl_agent.data.models import ChipDefinition, ChipPlay, EntryPicks, H2HMatch
 
+STARTERS = 11
 CAPTAIN_HISTORY_GWS = 5  # recent form matters more than early-season picks; ~7 requests per run
 
 
@@ -43,6 +45,7 @@ class OpponentSnapshot:
     last_picks: EntryPicks | None
     captain_history: tuple[CaptainChoice, ...]
     chips_remaining: frozenset[str]  # chips still usable in `event`'s window
+    active: bool = True  # still playing: changed something recently (D55)
 
 
 def find_opponent(matches: list[H2HMatch], my_entry: int) -> Opponent | None:
@@ -108,16 +111,39 @@ def history_events(event: int, n: int = CAPTAIN_HISTORY_GWS) -> list[int]:
     return list(range(max(1, event - n), event))
 
 
+def still_playing(picks_by_event: dict[int, EntryPicks], transfers: dict[int, int]) -> bool:
+    """Did they make a transfer, play a chip or change their XI or captain in the weeks we can see
+    (the last 4 changes of gameweek)? Auto-subs are undone: FPL made those, not the manager. Too
+    few weeks to tell (early season): assumed yes."""
+
+    def sheet(p: EntryPicks) -> tuple[frozenset[int], int]:
+        xi = {k.element for k in p.picks if k.position <= STARTERS}
+        for sub in reversed(p.automatic_subs):
+            xi = (xi - {sub.element_in}) | {sub.element_out}
+        return frozenset(xi), next(k.element for k in p.picks if k.is_captain)
+
+    gws = sorted(picks_by_event)
+    if len(gws) < CAPTAIN_HISTORY_GWS:
+        return True
+    return any(
+        transfers.get(b, 0) > 0
+        or picks_by_event[b].active_chip is not None
+        or sheet(picks_by_event[a]) != sheet(picks_by_event[b])
+        for a, b in itertools.pairwise(gws)
+    )
+
+
 def load_opponent(
-    client: FplClient, league_id: int, my_entry: int, event: int
+    client: FplClient, league_id: int, my_entry: int, event: int, coming: int | None = None
 ) -> OpponentSnapshot | None:
-    """Everything the opponent model needs for `event`, or None if I play the league average."""
+    """Everything the opponent model needs for `event`, or None if I play the league average.
+    `coming`: the next gameweek, when `event` is a later one: only weeks before it have picks."""
     opponent = find_opponent(client.h2h_matches(league_id, event), my_entry)
     if opponent is None:
         return None
     history = client.entry_history(opponent.entry_id)
     picks_by_event = {}
-    for gw in history_events(event):
+    for gw in history_events(coming or event):
         picks = client.entry_picks(opponent.entry_id, gw)
         if picks is not None:  # e.g. they joined late and have no team for that gameweek
             picks_by_event[gw] = picks
@@ -127,4 +153,5 @@ def load_opponent(
         last_picks=current_squad(picks_by_event),
         captain_history=captain_history(picks_by_event),
         chips_remaining=chips_remaining(client.bootstrap().chips, history.chips, event),
+        active=still_playing(picks_by_event, {h.event: h.event_transfers for h in history.current}),
     )

@@ -48,6 +48,18 @@ class Captaincy:
 
 
 @dataclass(frozen=True)
+class WeekAhead:
+    """One of the coming weeks in the plan, against that week's opponent (D55)."""
+
+    event: int
+    opponent: str
+    chip: str | None
+    p_win: float
+    p_win_without: float  # the same week without its chip
+    gain: float  # expected points the chip adds that week
+
+
+@dataclass(frozen=True)
 class GameweekReport:
     event: int
     deadline: datetime
@@ -75,6 +87,8 @@ class GameweekReport:
     p_win_before: float  # with the team as it was before this run
     free_next: int | None  # free transfers next gameweek
     update: str | None = None  # the final run: what the latest news changed
+    ahead: tuple[WeekAhead, ...] = ()  # the weeks after this one, as planned
+    ahead_note: str = ""  # why the chips are in those weeks
 
 
 def zone_label(tz: ZoneInfo) -> str:
@@ -93,6 +107,16 @@ def money(tenths: int) -> str:
 
 def plural(n: int, word: str) -> str:
     return f"{n} {word}{'' if n == 1 else 's'}"
+
+
+def week_ahead(w: WeekAhead) -> str:
+    head = f"  GW{w.event} vs {w.opponent}: "
+    if w.chip is None:
+        return f"{head}no chip, {w.p_win:.0%} to win"
+    return (
+        f"{head}{CHIP_LABELS[w.chip].upper()}, {w.p_win:.0%} to win "
+        f"({w.p_win_without:.0%} without it), {w.gain:+.1f} points that week"
+    )
 
 
 def subject(r: GameweekReport) -> str:
@@ -203,4 +227,13 @@ def body(r: GameweekReport, tz: ZoneInfo) -> str:
 
     if r.free_next is not None:
         lines += ["", f"LOOKING AHEAD: {plural(r.free_next, 'free transfer')} next week."]
+    if r.ahead:
+        lines += ["", "THE PLAN FOR THE NEXT WEEKS (re-checked every week)"]
+        lines += [week_ahead(w) for w in r.ahead]
+        planned = {w.chip for w in r.ahead}
+        waiting = [CHIP_LABELS[c.chip] for c in r.chips if not c.played and c.chip not in planned]
+        if waiting:
+            lines.append(f"  No week chosen yet: {', '.join(waiting)}")
+        if r.ahead_note:
+            lines.append(f"  Why these weeks: {r.ahead_note}")
     return "\n".join(lines) + "\n"

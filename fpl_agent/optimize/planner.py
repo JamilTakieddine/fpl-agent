@@ -13,12 +13,18 @@ of the XI plus the captain's bonus, a little for the bench (auto-subs need depth
 hit, plus FT_VALUE per free transfer still banked after the horizon: the D32 threshold expressed
 inside the plan, so a transfer that would be lost to the cap anyway costs nothing.
 
+Chips (5c) make this a much harder search: left to place them itself, the solver hit its time limit
+every week and returned poor plans. So each way to place the chips (a "schedule") is bounded first
+with the model's linear relaxation, which is quick and tight, and then solved exactly from the most
+promising down until no bound can beat the best plan found (D54).
+
 Expected points are a linear proxy: the plan's week-1 transfers are only a CANDIDATE, scored
 exactly with the simulations next to part 5's options before anything is made (agent.py).
 """
 
 from __future__ import annotations
 
+import itertools
 import time
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
@@ -80,6 +86,23 @@ def pair_moves(
     return tuple(moves)
 
 
+def chip_schedules(
+    chips: Mapping[str, Sequence[int]], must_play: Collection[str] = ()
+) -> list[dict[str, int]]:
+    """Every way to place the chips: chip -> week, leaving out the ones kept. At most one chip a
+    week, and the expiring ones played in as many weeks as they have."""
+    names = [c for c in chips if chips[c]]
+    expiring = [c for c in must_play if chips.get(c)]
+    forced = min(len(expiring), len({t for c in expiring for t in chips[c]}))
+    out = []
+    for choice in itertools.product(*[(None, *chips[c]) for c in names]):
+        schedule = {c: t for c, t in zip(names, choice, strict=True) if t is not None}
+        one_a_week = len(set(schedule.values())) == len(schedule)
+        if one_a_week and sum(c in schedule for c in expiring) >= forced:
+            out.append(schedule)
+    return out
+
+
 def plan_transfers(
     squad: Sequence[SquadPlayer],
     bank: int,
@@ -96,8 +119,46 @@ def plan_transfers(
     chip_values: Mapping[str, float] | None = None,
     must_play: Collection[str] = (),
 ) -> Plan:
-    """The best transfer (and chip) plan over len(xps) weeks. `squad` at SELLING prices, `pool`
-    at buying prices; xps[t][p] is player p's expected points in week t (0 = the coming week).
+    """The best plan: the first of plan_options, which documents the arguments."""
+    return plan_options(
+        squad,
+        bank,
+        free,
+        pool,
+        xps,
+        limits,
+        allow_hits=allow_hits,
+        max_transfers=max_transfers,
+        weights=weights,
+        time_limit_s=time_limit_s,
+        chips=chips,
+        chip_values=chip_values,
+        must_play=must_play,
+    )[0]
+
+
+def plan_options(
+    squad: Sequence[SquadPlayer],
+    bank: int,
+    free: int,
+    pool: Sequence[SquadPlayer],
+    xps: Sequence[Mapping[int, float]],
+    limits: Limits,
+    *,
+    allow_hits: bool = False,
+    max_transfers: int = MAX_TRANSFERS,
+    weights: Sequence[float] = WEEK_WEIGHTS,
+    time_limit_s: float = TIME_LIMIT_S,
+    chips: Mapping[str, Sequence[int]] | None = None,
+    chip_values: Mapping[str, float] | None = None,
+    must_play: Collection[str] = (),
+    near: float = 0.0,
+    most: int = 1,
+) -> list[Plan]:
+    """The best transfer (and chip) plan over len(xps) weeks, then up to `most` - 1 others that
+    place the chips differently and score within `near` of it, best first.
+    `squad` at SELLING prices, `pool` at buying prices; xps[t][p] is player p's
+    expected points in week t (0 = the coming week).
     `chips`: chip name -> the weeks it may be played (available and inside its window);
     `chip_values`: what keeping it beyond the horizon is worth (0 once its window ends inside).
     `must_play`: chips whose window ends inside the horizon. They're played (as many as there are
@@ -253,49 +314,112 @@ def plan_transfers(
         for p, t in fh_squad
     ]
     kept = [chip_values.get(c, 0.0) * v for c, by_week in play.items() for v in by_week.values()]
-    h.maximize(
+    h.setObjective(
         points
         + (h.qsum(extras) if extras else 0)
         - h.qsum(HIT_COST * w[t] * hits[t] for t in weeks)
         + FT_VALUE * ft[-1]
-        - (h.qsum(kept) if kept else 0)  # a chip played gives up what keeping it was worth
+        # a chip played gives up what keeping it was worth
+        - (h.qsum(kept) if kept else 0),
+        highspy.ObjSense.kMaximize,
     )
 
-    status = h.getModelStatus()
-    optimal = status == highspy.HighsModelStatus.kOptimal
-    found = h.getInfo().primal_solution_status == highspy.SolutionStatus.kSolutionStatusFeasible
-    if not (optimal or (status == highspy.HighsModelStatus.kTimeLimit and found)):
-        # A timed-out solve WITHOUT a feasible plan has meaningless values: never use them.
-        raise RuntimeError(f"no transfer plan found: {status}")
+    def place(schedule: Mapping[str, int]) -> None:
+        for c, by_week in play.items():
+            for t, v in by_week.items():
+                on = float(schedule.get(c) == t)
+                h.changeColBounds(v.index, on, on)
+
+    def left() -> float:
+        return time_limit_s - (time.perf_counter() - started)
+
+    def solve() -> tuple[bool, float] | None:
+        """(proven optimal, objective) with the chips as placed; None without a feasible plan. A
+        timed-out solve WITHOUT a feasible plan has meaningless values: never use them."""
+        h.setOptionValue("time_limit", h.getRunTime() + max(left(), 0.1))  # its clock keeps running
+        h.run()
+        status, got = h.getModelStatus(), h.getInfo()
+        optimal = status == highspy.HighsModelStatus.kOptimal
+        found = got.primal_solution_status == highspy.SolutionStatus.kSolutionStatusFeasible
+        if not (optimal or (status == highspy.HighsModelStatus.kTimeLimit and found)):
+            return None
+        return optimal, float(got.objective_function_value)
+
+    # Bound every chip schedule with the linear relaxation, then solve from the best bound down.
+    schedules = chip_schedules({c: list(by) for c, by in play.items()}, must_play)
+    bounds: list[tuple[float, dict[str, int]]] = []
+    if len(schedules) > 1:
+        h.setOptionValue("solve_relaxation", True)
+        for schedule in schedules:
+            place(schedule)
+            relaxed = solve() if left() > time_limit_s / 2 else None  # keep half for exact solves
+            if relaxed is None and h.getModelStatus() == highspy.HighsModelStatus.kInfeasible:
+                continue  # can't be played at all
+            # Not bounded (out of time): last, tried only if nothing else is left.
+            bounds.append((relaxed[1] if relaxed else float("-inf"), schedule))
+        h.setOptionValue("solve_relaxation", False)
+        bounds.sort(key=lambda b: -b[0])  # stable: ties keep the enumeration's order
+    else:
+        bounds = [(float("inf"), s) for s in schedules]
+
+    solved: list[tuple[float, list[float]]] = []
+    proven = all(b > float("-inf") for b, _ in bounds)
+    for bound, schedule in bounds:
+        top = max((o for o, _ in solved), default=None)
+        if top is not None:
+            enough = sum(o >= top - near for o, _ in solved) >= most
+            if bound <= top + MIP_GAP * abs(top) and (enough or bound < top - near):
+                break  # nothing left can beat the best plan, and the near ones are found
+            if left() <= 0:
+                proven = False
+                break
+        place(schedule)
+        result = solve()
+        if result is None:
+            continue
+        proven = proven and result[0]
+        solved.append((result[1], list(h.getSolution().col_value)))
+    if not solved:
+        raise RuntimeError(f"no transfer plan found: {h.getModelStatus()}")
+    solved.sort(key=lambda o: -o[0])
+    keep = [o for o in solved if o[0] >= solved[0][0] - near][:most]
+    seconds = time.perf_counter() - started
     position = {p: info[p].position for p in ids}
-    plan_weeks: list[tuple[Move, ...]] = []
-    played: list[str | None] = []
-    free_hit: list[tuple[int, ...] | None] = []
-    for t in weeks:
-        sells = [p for p in ids if h.val(sell[p, t]) > 0.5]
-        buys = [p for p in ids if h.val(buy[p, t]) > 0.5]
-        plan_weeks.append(pair_moves(sells, buys, position))
-        on = [c for c in play if t in play[c] and h.val(play[c][t]) > 0.5]
-        played.append(on[0] if on else None)
-        if on == ["freehit"]:
-            free_hit.append(tuple(p for p in ids if h.val(fh_squad[p, t]) > 0.5))
-        else:
-            free_hit.append(None)
-    # The free-transfer path, recomputed from the plan's decisions with FPL's own rule: exact even
-    # when the solver stops at its time limit (its own ft values only bound the path).
-    path = [free]
-    for moves, played_chip in zip(plan_weeks, played, strict=True):
-        path.append(next_free_transfers(path[-1], len(moves), limits, played_chip))
-    return Plan(
-        weeks=tuple(plan_weeks),
-        free_transfers=tuple(path),
-        objective=float(h.getInfo().objective_function_value),
-        optimal=optimal,
-        seconds=time.perf_counter() - started,
-        candidates=len(ids),
-        chips=tuple(played),
-        free_hit=tuple(free_hit),
-    )
+
+    def read(objective: float, values: list[float]) -> Plan:
+        def val(v: Any) -> float:
+            return float(values[v.index])
+
+        plan_weeks: list[tuple[Move, ...]] = []
+        played: list[str | None] = []
+        free_hit: list[tuple[int, ...] | None] = []
+        for t in weeks:
+            sells = [p for p in ids if val(sell[p, t]) > 0.5]
+            buys = [p for p in ids if val(buy[p, t]) > 0.5]
+            plan_weeks.append(pair_moves(sells, buys, position))
+            on = [c for c in play if t in play[c] and val(play[c][t]) > 0.5]
+            played.append(on[0] if on else None)
+            if on == ["freehit"]:
+                free_hit.append(tuple(p for p in ids if val(fh_squad[p, t]) > 0.5))
+            else:
+                free_hit.append(None)
+        # The free-transfer path, recomputed from the plan's decisions with FPL's own rule: exact
+        # even when the solver stops at its time limit (its own ft values only bound the path).
+        path = [free]
+        for moves, played_chip in zip(plan_weeks, played, strict=True):
+            path.append(next_free_transfers(path[-1], len(moves), limits, played_chip))
+        return Plan(
+            weeks=tuple(plan_weeks),
+            free_transfers=tuple(path),
+            objective=objective,
+            optimal=proven,
+            seconds=seconds,
+            candidates=len(ids),
+            chips=tuple(played),
+            free_hit=tuple(free_hit),
+        )
+
+    return [read(*o) for o in keep]
 
 
 # --- chip inputs (5c) ----------------------------------------------------------------------------

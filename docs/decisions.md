@@ -2637,6 +2637,54 @@ not tested with a real duplicate.
 **Consequences.** No cost unless an attempt fails. A refused attempt should still open D41's alert (it matches the
 failed attempt's error log; not yet seen with a retry), so an email may arrive although the retry succeeded; check the executions list before acting on it.
 
+## D54. The planner tries each chip schedule instead of one big search
+
+*2026-12-04. Found in the chip review before the GW15-19 run-in. Built and tested; not yet deployed.*
+
+**Context.** From GW10 to GW13 every save run's plan was "best found in the time limit" (60 s). On GW14's inputs the
+live planner returned a plan worth 219.6 when the best is 230.7: choosing the chip weeks is what made the search slow.
+With the chip weeks fixed, HiGHS proves the best plan in about 2 s.
+
+**Decision.** `planner.plan_options` lists every legal way to place the chips (`chip_schedules`), bounds each with the
+model's linear relaxation, then solves exactly from the best bound down and stops when no bound can beat the best plan.
+The model itself is unchanged. GW14 (136 schedules) and GW15 (60, all three chips forced): proven best in about 6 s.
+
+**Evidence.**
+- *The planner's own score:* GW14 219.6 -> 230.7; GW15, three chips forced, 248.0 -> 249.1.
+- *2025/26 replays, three starting squads:* new minus old +53, -2, +67 real points: mean +39 (± 46). **Not proof.** The
+  three runs nearly converge (all play a GW2 Wildcard), six ran at once, which handicaps a planner limited by time, and
+  a run with one small extra change (below) came out 47 (± 48) lower. The replay can't separate these versions: adopted
+  because the plans are provably better by the planner's own measure and every move still passes the exact check.
+
+**Alternatives rejected.**
+- *A longer time limit:* the search was far from finished at 60 s, and the save run has a deadline.
+- *Bench Boost's keep-value corrected for auto-subs (x 0.75):* measured (its real gain is 0.73-0.77 of the bench's
+  forecast), but no evidence it helps, and no effect until GW20. Left out; see Q17.
+
+## D55. The chip plan sees the coming opponents, and the email shows it
+
+*2026-12-04. Asked: "I just want to have visibility on the decisions the agent is making".*
+
+**Context.** Chip weeks were chosen by expected points only, so an opponent's strength played no part, and the email
+said "kept for a better week" without saying which.
+
+**Decision.**
+- *Opponents break ties* (`optimize/chip_plan.py`): among placements of the SAME chips within 1 point of the best (the
+  lineup picker's guard, D28), take the one that wins the most matches over the horizon. Same chips only: wins don't
+  count what keeping a chip is worth. If an opponent can't be loaded, the best plan on points stands.
+- *Managers who've stopped playing don't play chips* (`data/opponent.still_playing`): no transfer, chip, or change of XI
+  or captain (auto-subs undone) over the last 5 visible gameweeks. The others' ordinary-week rate is divided by the
+  share of holders still playing (`ACTIVE_HOLDERS`, 0.65).
+- *The email* lists the next weeks: opponent, chip, win chance with and without it, and why.
+
+**Evidence.** 220 random public teams, GW5-13 (one throttled pass, no names or ids kept): after 4 gameweeks without a
+change, 0 chips played in 409 chances; the others 3.3% (Triple Captain, 11/336) and 5.9% (Bench Boost, 25/422) a week.
+The opponent tie-break's gain is small: for GW15-19 it keeps the planner's own choice, and chip schedules played in GW14
+differed by at most about 0.03 wins over six matches. It can't be back-tested: past seasons have no opponents.
+
+**Known limits.** Later opponents keep today's squad, so later win chances run high. Their Free Hits and Wildcards
+aren't modelled.
+
 ## Findings
 
 *Phase 0 first successful run, 2026-09-24*
@@ -2789,6 +2837,8 @@ Recommendation:
 week for the squad; Wildcard is 15 and Free Hit 12, as starting points. Too low, and the agent plays chips early on
 ordinary weeks. Too high, and it saves them until GW15–19, when keeping them is worth nothing and they're used
 anyway.
+*Reviewed 2026-12-04, before the run-in:* GW8-13's best forecast gains were Bench Boost +10.3, Wildcard +8.3, Free Hit
+about +6, never near the bars, and GW14-19 has no doubles or blanks. No change for the first set; see Q17 for GW20.
 Recommendation: watch the weekly "keep it / play it" lines in the summary email. At about GW12, compare the
 Wildcard and Free Hit verdicts with what the simulations say they'd have gained, and adjust before the GW15–19
 run-in, when the first set must be used.
@@ -2841,3 +2891,15 @@ the chip on that lineup (D43); a later run, with the chip already active on FPL,
 FPL applies the chip to whoever is captain, so the captain may be chosen for ×2 when he scores ×3, and the email's
 win chance leaves the chip out. Not measured: how often the best captain differs between ×2 and ×3 (replay the
 GW10 final run with the chip passed to the scorer). Decide after measuring.
+
+**Q17. Correct the Bench Boost keep-value for auto-subs before the second chip set?** *(2026-12-04, D54.)* The bar counts
+the bench's whole forecast (15-17 points); a Bench Boost really adds about 75% of it, so an ordinary week can't reach it.
+Recommendation: decide at the GW20 chip review, with a steadier test than a season replay (its noise is about ± 45).
+
+**Q18. The week before a chip set's deadline enters the horizon (GW14, GW33), keep-values are too high.** *(2026-12-04.)*
+Only one gameweek is left outside the horizon, so at most one chip can really be kept, but all are priced as if they
+could be. In GW14 the six-week comparison found no real loss. Recommendation: fix before GW33.
+
+**Q19. A player who can't play may be named in the XI.** *(2026-12-04, E.Le Fée in GW14's test run.)* Starting him with a
+strong first substitute scores the same in every simulation (the auto-sub comes on), so the tie is arbitrary. It only
+costs points if he makes a surprise appearance. Recommendation: break the tie in favour of a starter who plays.

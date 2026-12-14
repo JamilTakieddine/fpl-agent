@@ -38,6 +38,10 @@ MIN_CAPTAIN_PROB = 0.01  # captains below this are dropped (then renormalised): 
 SCORING_CHIPS = ("3xc", "bboost")  # the chips that change this gameweek's score from their squad
 CHIP_FLOOR = 0.30  # chance in a chip-worthy gameweek, at least
 CHIP_CAP = 0.80  # never a certainty: people forget, or save it
+# Share of the managers holding a scoring chip who still play the game. In 220 random teams (GW10-13
+# of 2026/27), those who'd changed nothing for 4 gameweeks played 0 chips in 409 chances; the
+# others 3.3% (Triple Captain) and 5.9% (Bench Boost) a week (D55).
+ACTIVE_HOLDERS = 0.65
 FORFEIT_WEEKS = 2  # last gameweeks of a chip's window: a held chip may be played in ANY week
 
 # FPL's overall average ~= this x sum(ownership x points): fitted on GW6-10's pre-deadline

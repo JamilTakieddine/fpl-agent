@@ -27,6 +27,8 @@ from fpl_agent.data.odds_store import OddsStore
 from fpl_agent.data.opponent import load_opponent
 from fpl_agent.data.snapshots import SnapshotStore
 from fpl_agent.model.pipeline import NextGameweek, simulate_ahead, simulate_next
+from fpl_agent.model.points import PointsSamples
+from fpl_agent.optimize.chip_plan import MAX_OPTIONS, NEAR_POINTS, most_wins, same_chips
 from fpl_agent.optimize.lineup import (
     BUFFER,
     Choice,
@@ -36,6 +38,7 @@ from fpl_agent.optimize.lineup import (
     summarize,
 )
 from fpl_agent.optimize.opponent import (
+    ACTIVE_HOLDERS,
     availability,
     average_points,
     build_opponent_model,
@@ -43,8 +46,7 @@ from fpl_agent.optimize.opponent import (
     opponent_points,
     ordinary_chip_rates,
 )
-from fpl_agent.optimize.planner import Plan, chip_inputs, pair_moves
-from fpl_agent.optimize.planner import plan_transfers as optimize_plan
+from fpl_agent.optimize.planner import Plan, chip_inputs, pair_moves, plan_options
 from fpl_agent.optimize.rules import (
     Limits,
     Lineup,
@@ -62,7 +64,14 @@ from fpl_agent.optimize.transfers import (
     recommend_transfers,
     squad_values,
 )
-from fpl_agent.report import Captaincy, ChipVerdict, GameweekReport, Transfer
+from fpl_agent.report import (
+    Captaincy,
+    ChipVerdict,
+    GameweekReport,
+    Transfer,
+    WeekAhead,
+    week_ahead,
+)
 from fpl_agent.submit import (
     TEAM_CHIPS,
     TRANSFER_CHIPS,
@@ -100,36 +109,46 @@ class OpponentView:
 
 
 def the_opponent(
-    client: FplClient, nxt: NextGameweek, league: int | None, entry: int, limits: Limits
+    client: FplClient,
+    nxt: NextGameweek,
+    league: int | None,
+    entry: int,
+    limits: Limits,
+    later: tuple[int, PointsSamples] | None = None,
 ) -> OpponentView:
-    """Who I'm playing and their points in each simulation (FPL's average if nobody)."""
-    boot, sim = nxt.bootstrap, nxt.sim
+    """Who I'm playing and their points in each simulation (FPL's average if nobody). `later`: a
+    gameweek after the next one and its simulation (their squad as it stands today, D55)."""
+    boot = nxt.bootstrap
+    event, samples = later or (nxt.event, nxt.sim.points)
     ownership = {p.id: p.selected_by_percent for p in boot.elements}
-    snap = load_opponent(client, league, entry, nxt.event) if league is not None else None
+    snap = load_opponent(client, league, entry, event, nxt.event) if league is not None else None
     if snap is None or snap.last_picks is None:
-        points = average_points(sim.points, ownership)
+        points = average_points(samples, ownership)
         return OpponentView(
             "AVERAGE (FPL's overall average score)", "FPL's average score", (), {}, points
         )
     names = {p.id: p.web_name for p in boot.elements}
     positions = {p.id: boot.position_code(p.element_type) for p in boot.elements}
-    xp = {int(p): float(e) for p, e in zip(sim.points.player, sim.points.expected(), strict=True)}
+    xp = {int(p): float(e) for p, e in zip(samples.player, samples.expected(), strict=True)}
     # Ordinary weeks too (D44): how often managers still holding a chip played it, FPL-wide.
     ordinary = ordinary_chip_rates(
         boot.events, boot.total_players, boot.chips, nxt.calendar, nxt.event
     )
-    chips = chip_probabilities(nxt.event, snap.chips_remaining, boot.chips, nxt.calendar, ordinary)
+    # Managers who've stopped playing don't play chips; the rest do so more than average (D55).
+    held = snap.chips_remaining if snap.active else frozenset[str]()
+    ordinary = {c: q / ACTIVE_HOLDERS for c, q in ordinary.items()}
+    chips = chip_probabilities(event, held, boot.chips, nxt.calendar, ordinary)
     model = build_opponent_model(
         snap.last_picks,
         [c.captain for c in snap.captain_history],
         xp,
         chips,
         limits,
-        availability(boot.elements),
+        availability(boot.elements) if later is None else None,  # today's flags, this week only
     )
     ids = model.lineup.starters + model.lineup.bench
     points = opponent_points(
-        squad_sims(sim.points, ids), model, positions, limits, np.random.default_rng(nxt.event)
+        squad_sims(samples, ids), model, positions, limits, np.random.default_rng(event)
     )
     top = sorted(model.captain_probs.items(), key=lambda kv: -kv[1])[:3]
     captains = ", ".join(f"{names[p]} {q:.0%}" for p, q in top)
@@ -262,6 +281,10 @@ def run_gameweek(
             rec.best.p_target,
             allow_hits=allow_hits,
             making=make_transfers and live,
+            them=them,
+            rival=lambda gw, samples: the_opponent(
+                client, nxt, settings.h2h_league_id, settings.entry_id, limits, (gw, samples)
+            ),
         )
     chip_move = transfer_chip(say, advice, positions, limits) if advice else None
     to_make: tuple[Move, ...] = ()
@@ -533,6 +556,8 @@ def build_report(
         p_win_before=before.p_win,
         free_next=free_next,
         update=update,
+        ahead=advice.ahead if advice is not None else (),
+        ahead_note=advice.ahead_note if advice is not None else "",
     )
 
 
@@ -551,6 +576,8 @@ class Advice:
     weeks: list[Any]  # the horizon's points samples, the coming week first
     squad: list[SquadPlayer]  # the current squad at selling prices
     last_chance: frozenset[str] = frozenset()  # chips whose window ends THIS gameweek
+    ahead: tuple[WeekAhead, ...] = ()  # the weeks after this one, for the email
+    ahead_note: str = ""
 
 
 def plan_transfers(
@@ -565,6 +592,8 @@ def plan_transfers(
     *,
     allow_hits: bool,
     making: bool,
+    them: OpponentView,
+    rival: Callable[[int, PointsSamples], OpponentView],
 ) -> Advice | None:
     """Transfer (and chip) plan over the next five gameweeks (D32, D38, D39), reported to `out`.
     None when transfers are unlimited this week (a chip already active)."""
@@ -584,8 +613,8 @@ def plan_transfers(
         say("  Unlimited transfers this week (a wildcard / free hit is already active).")
         return None
     started = time.perf_counter()
-    ahead = simulate_ahead(client, nxt, len(WEEK_WEIGHTS), datetime.now(UTC).date())
-    weeks = [nxt.sim.points, *ahead.values()]
+    ahead_weeks = simulate_ahead(client, nxt, len(WEEK_WEIGHTS), datetime.now(UTC).date())
+    weeks = [nxt.sim.points, *ahead_weeks.values()]
     team_of = {p.id: p.team for p in boot.elements}
     squad = [
         SquadPlayer(p.element, positions[p.element], team_of[p.element], p.selling_price)
@@ -604,7 +633,7 @@ def plan_transfers(
     )
     last_chance = frozenset(name for name, _, last in available if last == nxt.event)
     try:
-        multi: Plan | None = optimize_plan(
+        options = plan_options(
             squad,
             bank,
             free,
@@ -615,10 +644,38 @@ def plan_transfers(
             chips=chip_weeks,
             chip_values=chip_values,
             must_play=expiring,
+            near=NEAR_POINTS,
+            most=MAX_OPTIONS,
         )
+        multi: Plan | None = options[0]
     except Exception as e:  # never let the planner stop a gameweek: part 5's options remain
-        multi = None
+        options, multi = [], None
         say(f"  Plan: the optimizer failed ({type(e).__name__}: {e}); using the screened options.")
+    ahead: tuple[WeekAhead, ...] = ()
+    note = ""
+    if options:
+        try:  # chips placed within a point of each other: take the one that wins more (D55)
+            rivals = [them, *(rival(gw, w) for gw, w in ahead_weeks.items())]
+            multi, seen = most_wins(
+                options, [s.id for s in squad], weeks, [r.points for r in rivals], positions, limits
+            )
+            ahead = tuple(
+                WeekAhead(
+                    nxt.event + t,
+                    rivals[t].name,
+                    w.chip,
+                    w.p_win,
+                    w.p_win_without,
+                    w.points - w.points_without,
+                )
+                for t, w in enumerate(seen)
+            )
+            note = plan_note(same_chips(options), multi, nxt.event)
+            for a in ahead:
+                say(week_ahead(a))
+            say(f"  {note}")
+        except Exception as e:  # the best plan on points stands
+            say(f"  Plan vs the coming opponents: skipped ({type(e).__name__}: {e})")
     chip_now = multi.chips[0] if multi is not None and multi.chips else None
     plain = multi is not None and multi.weeks[0] and chip_now not in TRANSFER_CHIPS
     extra = (multi.weeks[0],) if plain and multi is not None else ()
@@ -674,9 +731,9 @@ def plan_transfers(
         say(f"  Watch: {p.web_name}, {p.chance_of_playing_next_round}% ({p.news})")
     say(
         f"  Screened {plan.considered:,} legal options over {gws} in "
-        f"{time.perf_counter() - started:.0f}s (including simulating {len(ahead)} more gameweeks)."
+        f"{time.perf_counter() - started:.0f}s (with {len(ahead_weeks)} more gameweeks simulated)."
     )
-    return Advice(plan, players, multi, chip_values, weeks, squad, last_chance)
+    return Advice(plan, players, multi, chip_values, weeks, squad, last_chance, ahead[1:], note)
 
 
 CHIP_LABELS = {
@@ -685,6 +742,25 @@ CHIP_LABELS = {
     "wildcard": "Wildcard",
     "freehit": "Free Hit",
 }
+
+
+def plan_note(options: Sequence[Plan], chosen: Plan, event: int) -> str:
+    """Why the plan's chips are in those weeks, in plain words. Empty without chips."""
+
+    def order(p: Plan) -> str:
+        played = [f"{CHIP_LABELS[c]} GW{event + t}" for t, c in enumerate(p.chips) if c]
+        return ", ".join(played) or "no chip"
+
+    if not any(chosen.chips):
+        return ""
+    others = [o for o in options if o is not chosen]
+    if not others:
+        return "this order has the most expected points; no other comes within a point."
+    gap = abs(chosen.objective - others[0].objective)
+    return (
+        f"of the {len(options)} orders within a point of the best, this one wins the most "
+        f"matches. Next: {order(others[0])} ({gap:.1f} points apart)."
+    )
 
 
 def report_plan(
