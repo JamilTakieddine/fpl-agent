@@ -58,6 +58,23 @@ SURPRISE_NON_START = 0.10
 GOALKEEPER_SURPRISE_NON_START = 0.035
 GOALKEEPER = 1  # element_type
 
+# GW16 review (D60-D63), measured on the agent's own GW6-18 snapshots. Each is a correction to
+# how a player's chance of playing splits between starting and coming off the bench; with the
+# neutral values (share 0, factor 1, rule off) the model is exactly the D50 one.
+# D60: an unflagged regular starter who doesn't start usually still plays: of the starts the
+# surprise rate removes, this share are cameos instead of no minutes (by element_type).
+SURPRISE_CAMEO_SHARE: dict[int, float] = {1: 0.0, 2: 1.0, 3: 1.0, 4: 1.0}
+# D61: doubtful at the deadline (0 < chance < 100%): starts are scaled by DOUBTFUL_START and
+# DOUBTFUL_CAMEO x the start rate is added as cameos (eased back in, or kept on the bench).
+DOUBTFUL_START = 0.45
+DOUBTFUL_CAMEO = 0.2
+# D62: back from injury (every window match excused). The role comes from before the injury
+# (the last HISTORY_GWS gameweeks with injured matches excused), and the first match back is
+# mostly from the bench: start rate = pre-injury rate x RETURN_START, plus RETURN_CAMEO.
+RETURN_RULE = True
+RETURN_START = 0.45
+RETURN_CAMEO = 0.35
+
 
 @dataclass(frozen=True)
 class RoleHistory:
@@ -142,15 +159,25 @@ def season_start_rate(player: Player, team_finished_matches: int) -> float:
 
 
 def predict(player: Player, history: RoleHistory, prior_start_rate: float) -> LineupPrediction:
-    """Blend recent role with one pseudo-match of season-long behaviour, times availability."""
+    """Blend recent role with one pseudo-match of season-long behaviour, times availability.
+
+    `prior_start_rate` is the season-long rate, or for a player back from injury his rate from
+    before it (predict_all, D62)."""
     n = history.team_matches + PRIOR_MATCHES
-    start_rate = (history.starts + PRIOR_MATCHES * prior_start_rate) / n
+    base = (history.starts + PRIOR_MATCHES * prior_start_rate) / n
+    cameo_rate = history.sub_appearances / n
+    p_avail = availability(player)
+    if RETURN_RULE and history.team_matches == 0 and history.excused > 0 and p_avail == 1.0:
+        base, cameo_rate = prior_start_rate * RETURN_START, RETURN_CAMEO  # first match back
     surprise = (
         GOALKEEPER_SURPRISE_NON_START if player.element_type == GOALKEEPER else SURPRISE_NON_START
     )
-    start_rate *= 1 - surprise
-    cameo_rate = history.sub_appearances / n
-    p_avail = availability(player)
+    start_rate = base * (1 - surprise)
+    cameo_rate += base * surprise * SURPRISE_CAMEO_SHARE.get(player.element_type, 0.0)
+    if 0.0 < p_avail < 1.0:  # doubtful (D61)
+        cameo_rate += start_rate * DOUBTFUL_CAMEO
+        start_rate *= DOUBTFUL_START
+    cameo_rate = min(cameo_rate, 1.0 - start_rate)
     return LineupPrediction(
         player_id=player.id,
         p_available=p_avail,
@@ -210,6 +237,24 @@ def excused_matches(
     return excused
 
 
+def pre_injury_rate(
+    calendar: Calendar,
+    player: Player,
+    lives: list[LiveElement],
+    snapshots: dict[int, FlagSnapshot],
+    gameweeks: list[int],
+) -> float | None:
+    """His start rate over these gameweeks with injured matches excused (D62): the role he had
+    before the injury, which the season rate understates (it counts injured matches as
+    non-starts). None if every match was excused."""
+    excused = excused_matches(calendar, player, lives, snapshots, gameweeks)
+    matches = team_matches_in(calendar, player.team, gameweeks) - excused
+    if not matches:
+        return None
+    history = role_history(matches, lives)
+    return history.starts / history.team_matches
+
+
 def predict_all(
     players: list[Player],
     calendar: Calendar,
@@ -230,6 +275,13 @@ def predict_all(
     for gw in window:
         for el in lives_by_event[gw].elements:
             by_player.setdefault(el.id, []).append(el)
+    # The longer history, for the role before an injury (D62).
+    longer = [gw for gw in history_events(event) if gw in lives_by_event]
+    by_player_longer: dict[int, list[LiveElement]] = {}
+    if RETURN_RULE:
+        for gw in longer:
+            for el in lives_by_event[gw].elements:
+                by_player_longer.setdefault(el.id, []).append(el)
 
     all_past = [gw for gw in calendar.gameweeks if gw < event]
     predictions = {}
@@ -239,6 +291,11 @@ def predict_all(
         matches = team_matches_in(calendar, p.team, window) - excused
         history = role_history(matches, lives, excused=len(excused))
         prior = season_start_rate(p, len(team_matches_in(calendar, p.team, all_past)))
+        if RETURN_RULE and history.excused > 0:
+            before = pre_injury_rate(
+                calendar, p, by_player_longer.get(p.id, []), snapshots or {}, longer
+            )
+            prior = prior if before is None else before
         predictions[p.id] = predict((available_as or {}).get(p.id, p), history, prior)
 
     team_matches = {t: len(team_matches_in(calendar, t, window)) for t in {p.team for p in players}}

@@ -2755,6 +2755,128 @@ No points are lost in the model, but if he does play a few minutes he blocks a s
 **Decision.** The lineup picker's last tie-break, after expected points and win chance: the XI whose starters play
 most (`Candidates.starters_playing`). It only acts on exact ties, so it never gives up points (tested).
 
+## D60. A regular starter who doesn't start usually still comes on: most surprise non-starts become cameos
+
+*2026-12-31. GW16 review (Q15 and the GW16-18 minutes check), fix (c). Decided with the user: adopt.*
+
+**Method for D60-D63.** Every fix was fitted on the agent's own deadline snapshots for GW6–12 and tested on GW13–18
+(three-way Brier score over start / cameo / no minutes, "B3", lower is better). Scripts and outputs:
+`data/cache/validation/gw16_review/` (`fit.py`, `test.py`, `fit_b.py`, `fit_d.py`; not in the repo, the cache is local).
+Then the D47 lineup back-test, GW6–18, every manager in the league (143 team-weeks), today's code against fixes (a)-(c)
+together, same simulations (paired seeds).
+
+**Context.** D50's 10% surprise non-start rate removed starts from unflagged regulars and turned all of them into no
+minutes. On GW13–18, unflagged regular starters were predicted to play 89.3% and played 97.2% (715 player-weeks): a
+regular who isn't named in the XI is usually on the bench and comes on.
+
+**Decision.** `SURPRISE_CAMEO_SHARE`: of the starts the surprise rate removes, this share become cameos: defenders,
+midfielders and forwards 1.0 (the fit's value), keepers 0 (a keeper who doesn't start almost never comes on; 0.55 fitted,
+but the held-out difference was 0.0219 against 0.0220, noise).
+
+**Evidence (held-out GW13–18).** Regulars' play 89.3% → 96.6% (real 97.2%). Every player B3 0.2665 → 0.2617; every
+position improves.
+
+**Alternatives rejected.** *A lower surprise rate:* starts were already right (89.3% predicted, 91.2% real); only the
+split was wrong. *The fitted 0.55 for keepers:* no measurable gain.
+
+## D61. A doubtful flag moves starts to the bench
+
+*2026-12-31. Same review, fix (a). Decided with the user: adopt.*
+
+**Context.** A player FPL flags doubtful (25/50/75%) had his start rate multiplied by that chance. On GW13–18 doubtful
+players were predicted to start 30.7% and started 15.1% (139 player-weeks), while playing was about right (35.0%
+against 37.4%): doubtful players who do play are often eased back from the bench.
+
+**Decision.** For 0 < chance < 100%: starts × `DOUBTFUL_START` = 0.45, plus `DOUBTFUL_CAMEO` = 0.2 × the start rate as
+cameos (fitted on GW6–12). The chance of playing at all still comes from the flag.
+
+**Evidence (held-out GW13–18).** Doubtful B3 0.5109 → 0.4730; predicted starts 30.7% → 22.4% (real 15.1%: still high,
+so the fit is conservative). Every player 0.2617 → 0.2602.
+
+**Alternatives rejected.** *Leave it:* the flag doubles their starts. *Fit on all weeks:* then nothing would be held out.
+
+## D62. First match back from injury: the pre-injury role, mostly from the bench
+
+*2026-12-31. Same review, fix (b), answers the first half of Q15. Decided with the user: adopt.*
+
+**Context.** D52: when every match in a player's 2-gameweek lineup window was excused (injured), his prediction rested
+on the season rate, which counts the injured matches as non-starts; a longer-history fallback overstated starts and was
+not adopted.
+
+**Decision.** `RETURN_RULE`: for a player whose whole window was excused and who is now unflagged, the role comes from
+the last 6 gameweeks with the injured matches excused (`lineups.pre_injury_rate`), and the first match back is mostly
+from the bench: starts = pre-injury rate × `RETURN_START` 0.45, plus `RETURN_CAMEO` 0.35. The run now loads flag
+snapshots for all 6 gameweeks (`history_events`), not just the window.
+
+**Evidence: weaker than D60 and D61, said plainly.** The first version (every returner, flagged or not) FAILED the
+held-out test (returners B3 0.0379 → 0.0412) and was dropped. The narrowed rule (unflagged only) was then tested both
+ways round, since it was a second attempt: fit GW6–12, test GW13–18: 0.0379 → 0.0372; fit GW13–18, test GW6–12:
+0.0686 → 0.0637; every player flat or slightly better. Values pooled over GW6–18.
+
+**Alternatives rejected.** *The first version:* failed. *D52's fallback:* overstated starts.
+
+**Lineup back-test, (a)-(c) together (D47, GW6–18, 143 team-weeks).**
+- Real points, fixes minus today: **+0.34 per team-week (95% −0.19 to +0.87)**; 42 lineups changed, +49 points in all.
+  Your team: +4 over 13 weeks.
+- H2H results: 3 changed, −1 league point in all. Armband points against the managers' own: −0.48 → −0.17.
+- Win-chance Brier 0.196 → 0.201 (the predicted chances got very slightly less sharp; within noise).
+- So: better minutes predictions, no evidence of a points loss, a gain not proven. Adopted on that basis (the D50 rule).
+
+**Consequences.** `fpl_agent/data/lineups.py` (the constants and `pre_injury_rate`), `fpl_agent/model/pipeline.py` and
+`fpl_agent/validation/optimizer.py` (snapshots over `history_events`); tests in `test_lineups.py`, `test_snapshots.py`.
+Deployed only after the GW19 deadline.
+
+## D63. Undated injuries: a measured chance of return in later horizon weeks
+
+*2026-12-31. Same review, fix (d), answers the second half of Q15. Decided with the user: adopt as fitted, all four
+weeks (alternatives offered: weeks 4-5 only, or off until shadow mode).*
+
+**Context.** D32: an injured player with no return date ("Unknown return date") is given 0% to play in every week of the
+5-week horizon. In fact, over GW7–18, 4.9% played the week after next, 8.7%, 13.6% and 15.9% two to four weeks after.
+
+**Decision.** `injuries.UNDATED_RETURN = (8, 24, 44, 60)`: in horizon week k (k = 1 is the week after next) he is
+treated as doubtful at that chance (so D61 applies). The coming gameweek is unchanged: FPL's flag is 0% and is used as
+is. Fitted with the split by the week of the outcome (a first fit leaked: fit and test weeks overlapped).
+
+**Evidence.** Held-out both ways: fit GW7–12, test GW13–18: B3 0.1611 → 0.1548; fit GW13–18, test GW7–12: 0.2676 →
+0.2361. But: the two folds fit very different chances ([16, 36, 60, 80] against [4, 12, 32, 48]); in the first fold
+the two nearest weeks got worse (k = 1: 0.0326 → 0.0361; k = 2: 0.1060 → 0.1114); and the pooled values still
+under-predict (2.2 / 5.9 / 9.8 / 12.7% played, predicted, against 4.9 / 8.7 / 13.6 / 15.9% real).
+
+**What it can't show.** No decision-level test: the planner back-test doesn't apply later-week flags. It only affects
+transfers (the coming week's lineup and captain are unchanged). Your squad held an undated injury at 1 of 12 deadlines
+(GW15, a Free Hit week).
+
+**Why adopt on calibration alone.** Even with it, every week stays below the real return rate: the error keeps today's
+direction (too pessimistic), only smaller, so it can't make the agent overrate an injured player on average. Rough
+stake (arithmetic, not a model run): a player worth 5 points a week when fit is worth about 1.1 horizon points with it,
+0 today, at most about 1.5 by the real rates; a transfer must gain 1.5 (D32), so it tips only close calls.
+
+**Alternatives rejected.** *Keep 0%:* known to be too low. *Only weeks 4-5 ahead (where both folds improved):* the
+pooled values for weeks 2-3 are below the real rates too. *Off until shadow mode:* the user preferred the calibration
+gain now. Known gap: a season-ending injury and a two-week one read the same in FPL's news.
+
+## D64. A structured record of every run (decisions, forecasts, every player's expected points)
+
+*2026-12-31. From the GW16 review's list of checks. Built at the user's request.*
+
+**Context.** Checking the model against results (the component rebuild, win-chance calibration, transfer audits)
+meant rebuilding each week's inputs from snapshots: hours of compute and only possible for what the snapshots kept.
+The email says what was decided in words only.
+
+**Decision.** `fpl_agent/decisions.py`: each gameweek run writes `runs/decisions/gwNN_<mode>.json` (or `_test` for a
+dry run): squad, XI, bench, captain, chip, transfers, both teams' simulated score spread (mean, sd, every 5th
+percentile), P(win / draw / win by the buffer) after any hit, the chosen lineup beside the most-expected-points one,
+the opponent's captain spread, and every player's expected points by component and chance of playing. A pure function of
+the run's objects; a failed write is logged and never stops the run (D58). Checked on a real GW19 build: 167 KB, 695
+players; P(win by the buffer) equal to the optimizer's.
+
+**Alternatives rejected.** *Parse the emails:* words, no per-player numbers. *Keep rebuilding from snapshots:* hours
+per check. *A database:* one JSON file per run is enough.
+
+**Consequences.** About 13 MB a season in the bucket. That's an exception to D45 ("nothing grows with use"): small,
+and the point is to keep it. `RunResult.record`; `run.write_decision_record`; `tests/test_decisions.py`.
+
 ## Findings
 
 *Phase 0 first successful run, 2026-09-24*
@@ -2948,7 +3070,8 @@ net loss). Untested idea: a tie-break, not a constraint: among lineups within a 
 the one with fewer starters below a low chance of playing. Adopt it only if the back-test shows it scores better.
 Low priority.
 
-**Q15. How should a player back from injury be predicted?** *(D52, 2026-11-16.)* **Revisit at GW16.** A fallback to a
+**Q15. How should a player back from injury be predicted?** *(D52, 2026-11-16.)* **Answered 2026-12-31: D62 (first
+match back) and D63 (undated injuries).** A fallback to a
 longer history fixed how often returning players play but overstated their starts in the first match back (20.8%
 started, 56.6% played, GW6–10). Candidate: first match back mostly from the bench, then the pre-injury role; and
 undated injuries given a measured return chance instead of 0% for the whole horizon. Re-measure with GW6–15

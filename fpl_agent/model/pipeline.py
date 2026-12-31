@@ -15,7 +15,7 @@ from fpl_agent.data.calendar import Calendar, build_calendar, next_deadline
 from fpl_agent.data.client import FplClient
 from fpl_agent.data.injuries import as_of, first_kickoffs
 from fpl_agent.data.kalshi import KalshiClient
-from fpl_agent.data.lineups import history_events, predict_all, window_events
+from fpl_agent.data.lineups import history_events, predict_all
 from fpl_agent.data.models import Bootstrap, EventLive, Fixture
 from fpl_agent.data.odds import load_odds_or_none
 from fpl_agent.data.odds_store import FileOddsStore, OddsStore, usable_saved_odds
@@ -62,7 +62,8 @@ def simulate_next(
     # Live data for the fits (minutes, bonus); the lineup model uses its own shorter window.
     lives = {gw: client.event_live(gw) for gw in history_events(event)}
     snap_store = snapshot_store or FileSnapshotStore(settings.snapshot_dir)
-    snaps = {gw: s for gw in window_events(event) if (s := snap_store.load(gw)) is not None}
+    # The longer history's snapshots too: the role before an injury excuses injured weeks (D62).
+    snaps = {gw: s for gw in history_events(event) if (s := snap_store.load(gw)) is not None}
     predictions = predict_all(boot.elements, cal, lives, event, snaps)
 
     gw_fixtures = list(cal.get(event).fixtures)
@@ -97,7 +98,7 @@ def simulate_ahead(
         week = cal.get(gw)
         kickoffs = first_kickoffs(week.fixtures)
         later = {
-            p.id: as_of(p, week.deadline, nxt.deadline, today, kickoffs.get(p.team))
+            p.id: as_of(p, week.deadline, nxt.deadline, today, kickoffs.get(p.team), gw - nxt.event)
             for p in boot.elements
         }
         predictions = predict_all(

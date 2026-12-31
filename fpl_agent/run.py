@@ -122,6 +122,28 @@ def email_body(result: RunResult, log: str, tz: ZoneInfo, failed: bool) -> str:
     return "\n".join(parts)
 
 
+def decision_record_name(event: int, mode: str, live: bool) -> str:
+    """Where a run's decision record goes (D64): one per gameweek and mode; a test run's own."""
+    return f"runs/decisions/gw{event:02d}_{mode}{'' if live else '_test'}.json"
+
+
+def write_decision_record(
+    bucket: GcsBucket, result: RunResult, mode: str, live: bool, stood_in: bool
+) -> None:
+    """Optional (D58): nothing reads it back, so a failure is logged and the run goes on."""
+    if result.record is None:
+        return
+    name = decision_record_name(result.event, mode, live)
+    try:
+        record = {**result.record, "mode": mode, "stood_in": stood_in}
+        record["written_at"] = datetime.now(UTC).isoformat()
+        record["execution"] = os.environ.get("CLOUD_RUN_EXECUTION")  # links to the logs
+        bucket.write(name, json.dumps(record, default=str))
+        print(f"decision record written: {name}")
+    except Exception as e:  # noqa: BLE001 - optional by design
+        print(f"decision record not written ({type(e).__name__}: {e}); the run is unaffected")
+
+
 def gameweek_work(
     mode: str,
     client: FplClient,
@@ -170,6 +192,7 @@ def gameweek_work(
         proof["verified"] = result.saved.verified
         proof["stood_in"] = stood_in
         bucket.write(saved_record(result.event), json.dumps(proof))
+    write_decision_record(bucket, result, mode, live, stood_in)
     subject = email_subject(mode, result, live)
     if subject:
         if stood_in:

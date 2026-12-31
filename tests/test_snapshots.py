@@ -1,6 +1,6 @@
 # Flag (and ownership) snapshots: recording rules (before the deadline only, latest wins), the file
-# store, and how lineup predictions excuse matches a player was flagged out for; synthetic data, no
-# network.
+# store, how lineup predictions excuse matches a player was flagged out for, and the role before an
+# injury that the first match back uses (D62); synthetic data, no network.
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ import pytest
 
 from fpl_agent.data import lineups
 from fpl_agent.data.calendar import build_calendar
-from fpl_agent.data.lineups import load_predictions, predict_all
+from fpl_agent.data.lineups import SURPRISE_NON_START, load_predictions, predict_all
 from fpl_agent.data.models import (
     Bootstrap,
     EventLive,
@@ -257,3 +257,41 @@ def test_a_later_week_keeps_the_excuse_but_not_the_flag(bootstrap_json: Any) -> 
     pred = predict_all(boot.elements, cal, lives, 5, available_as={PID: fit})[PID]
     assert pred.history.excused == 1
     assert pred.p_available == 1.0
+
+
+# --- the role before an injury (D62) ----------------------------------------------------------
+
+
+def test_pre_injury_rate_skips_the_matches_he_was_flagged_out_for(bootstrap_json: Any) -> None:
+    boot, cal, lives = history_setup(bootstrap_json)  # starts GW1 + GW4, absent GW2-3
+    me, mine = boot.elements[0], [ev.elements[0] for ev in lives.values()]
+    injured = {2: snap(2, "i", 0), 3: snap(3, "i", None)}
+    assert lineups.pre_injury_rate(cal, me, mine, injured, [1, 2, 3, 4]) == 1.0
+    assert lineups.pre_injury_rate(cal, me, mine, {}, [1, 2, 3, 4]) == 0.5  # nothing excused
+    assert lineups.pre_injury_rate(cal, me, mine, injured, [2, 3]) is None  # no role to go on
+
+
+def test_first_match_back_takes_the_role_from_before_the_injury(
+    bootstrap_json: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Starts GW1 and GW2, flagged out (0 minutes) GW3 and GW4, fit again for GW5: the 2-week
+    window is all excused, so his role comes from GW1-2 (2 of 2 started), not the season rate
+    (2 starts in 4 team matches)."""
+    monkeypatch.setattr(lineups, "WINDOW_GWS", 2)
+    monkeypatch.setattr(lineups, "SURPRISE_CAMEO_SHARE", {})
+    monkeypatch.setattr(lineups, "RETURN_START", 1.0)
+    monkeypatch.setattr(lineups, "RETURN_CAMEO", 0.0)
+    monkeypatch.setattr(lineups, "top_up_starters", lambda preds, players, matches: preds)
+    boot = season(bootstrap_json)
+    mid = boot.elements[0].model_copy(update={"element_type": 3})
+    boot = boot.model_copy(update={"elements": [mid]})
+    cal = build_calendar(boot, [fx(gw, gw, 1, 2, finished=True) for gw in range(1, 5)])
+    lives = {1: live_gw(1, 90, 1), 2: live_gw(2, 90, 1), 3: live_gw(3, 0, 0), 4: live_gw(4, 0, 0)}
+    injured = {3: snap(3, "i", 0), 4: snap(4, "i", 0)}
+    monkeypatch.setattr(lineups, "RETURN_RULE", True)
+    back = predict_all(boot.elements, cal, lives, 5, injured)[PID]
+    assert (back.history.team_matches, back.history.excused) == (0, 2)
+    assert back.p_start == pytest.approx(1.0 * (1 - SURPRISE_NON_START))
+    monkeypatch.setattr(lineups, "RETURN_RULE", False)
+    before = predict_all(boot.elements, cal, lives, 5, injured)[PID]
+    assert before.p_start == pytest.approx(0.5 * (1 - SURPRISE_NON_START))  # the season rate

@@ -1,7 +1,8 @@
 # Phase 3 part 5: transfer recommendations - the agreed thresholds (free, capped, hits), the quick
 # lineup value against brute force, and planted squads (a clear upgrade, a buy only a second sale
 # can fund, the club limit, a marginal gain that only the 5-transfer cap makes worth taking);
-# synthetic simulations, no network. The flag-duration rules for later weeks are tested too.
+# synthetic simulations, no network. The flag-duration rules for later weeks are tested too,
+# including an undated injury's measured return chance (D63).
 
 from __future__ import annotations
 
@@ -11,6 +12,7 @@ from typing import Any
 import numpy as np
 import pytest
 
+from fpl_agent.data import injuries
 from fpl_agent.data.injuries import as_of, first_kickoffs, return_date
 from fpl_agent.data.models import Bootstrap, Player, PositionCode
 from fpl_agent.model.points import PointsSamples
@@ -184,6 +186,27 @@ def test_flags_in_later_weeks(bootstrap_json: Any) -> None:
     assert as_of(unknown, LATER, NEXT, TODAY).status == "i"  # cautious: out all horizon
     gone = player(bootstrap_json, "u", 0, "Has joined Oxford United on loan until January")
     assert as_of(gone, LATER, NEXT, TODAY).status == "u"
+
+
+def test_an_undated_injury_may_return_later_in_the_horizon(
+    bootstrap_json: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(injuries, "UNDATED_RETURN", (10, 30))
+    unknown = player(bootstrap_json, "i", 0, "Knee injury - Unknown return date")
+    assert as_of(unknown, NEXT, NEXT, TODAY, weeks_ahead=0) is unknown  # next GW: as flagged
+    week1 = as_of(unknown, LATER, NEXT, TODAY, weeks_ahead=1)
+    assert (week1.status, week1.chance_of_playing_next_round) == ("d", 10)
+    assert as_of(unknown, LATER, NEXT, TODAY, weeks_ahead=2).chance_of_playing_next_round == 30
+    # Past the last measured week: its value, never a drop back to 0.
+    assert as_of(unknown, LATER, NEXT, TODAY, weeks_ahead=4).chance_of_playing_next_round == 30
+    dated = player(bootstrap_json, "i", 0, "Hamstring injury - Expected back 30 Oct")
+    assert as_of(dated, LATER, NEXT, TODAY, weeks_ahead=2).status == "i"  # a date wins
+    banned = player(bootstrap_json, "s", 0, "Suspended")
+    assert as_of(banned, LATER, NEXT, TODAY, weeks_ahead=2).status == "s"  # injuries only
+    gone = player(bootstrap_json, "u", 0, "Has joined Oxford United on loan until January")
+    assert as_of(gone, LATER, NEXT, TODAY, weeks_ahead=2).status == "u"
+    monkeypatch.setattr(injuries, "UNDATED_RETURN", ())
+    assert as_of(unknown, LATER, NEXT, TODAY, weeks_ahead=2).status == "i"  # off: cautious
 
 
 def test_first_kickoff_per_team() -> None:

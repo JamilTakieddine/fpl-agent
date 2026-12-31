@@ -24,6 +24,12 @@ from fpl_agent.data.models import Fixture, Player
 _RETURN = re.compile(r"(?:Expected back|until) (\d{1,2}) ([A-Z][a-z]{2})\b")
 DOUBTFUL = "d"
 GONE = ("u", "n")
+INJURED = "i"
+# D63: an undated injury ("i", no date) in the horizon week k gameweeks after the next one gets
+# UNDATED_RETURN[k - 1] (percent) as his chance of playing instead of 0 (the last value for weeks
+# further out), fitted on the agent's snapshots; empty = the old cautious reading (out for the
+# whole horizon).
+UNDATED_RETURN: tuple[int, ...] = (8, 24, 44, 60)
 
 
 def return_date(news: str, today: date) -> date | None:
@@ -60,11 +66,13 @@ def as_of(
     first_deadline: datetime,
     today: date,
     kickoff: datetime | None = None,
+    weeks_ahead: int = 0,
 ) -> Player:
     """The player as the lineup model should see him for the gameweek with `deadline`:
     unchanged for the first (next) gameweek, otherwise with the flag cleared once it has run out.
     `kickoff`: his team's first match that gameweek, which a return date is compared with
-    (the deadline if unknown)."""
+    (the deadline if unknown). `weeks_ahead`: gameweeks after the next one (1 = the week after),
+    for an undated injury's measured return chance (D63)."""
     flagged = player.status != "a" or player.chance_of_playing_next_round is not None
     if deadline <= first_deadline or not flagged or player.status in GONE:
         return player
@@ -76,6 +84,12 @@ def as_of(
     else:
         recovered = False  # injured or suspended, no date: out for the horizon
     if not recovered:
+        if back is None and player.status == INJURED and weeks_ahead > 0 and UNDATED_RETURN:
+            # D63: some come back within the horizon; past the last measured week, its value
+            chance = UNDATED_RETURN[min(weeks_ahead, len(UNDATED_RETURN)) - 1]
+            return player.model_copy(
+                update={"status": DOUBTFUL, "chance_of_playing_next_round": chance}
+            )
         return player
     return player.model_copy(
         update={"status": "a", "chance_of_playing_next_round": None, "news": ""}

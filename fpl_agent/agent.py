@@ -26,6 +26,7 @@ from fpl_agent.data.models import MyTeam, PositionCode
 from fpl_agent.data.odds_store import OddsStore
 from fpl_agent.data.opponent import load_opponent
 from fpl_agent.data.snapshots import SnapshotStore
+from fpl_agent.decisions import decision_record
 from fpl_agent.model.pipeline import NextGameweek, simulate_ahead, simulate_next
 from fpl_agent.model.points import PointsSamples
 from fpl_agent.optimize.chip_plan import MAX_OPTIONS, NEAR_POINTS, most_wins, same_chips
@@ -189,6 +190,7 @@ class RunResult:
     transfer_error: str | None = None
     chip: str | None = None  # a chip this run played (5c)
     report: GameweekReport | None = None  # the email's facts (D46)
+    record: dict[str, Any] | None = None  # the machine-readable decision record (D64)
 
 
 def apply_moves(
@@ -445,6 +447,31 @@ def run_gameweek(
         playable=playable,
         update="; ".join(diff) if not make_transfers and diff else None,
     )
+    record = None
+    try:  # optional, like the other extras (D58): a bug here never costs the gameweek
+        made = to_make if make_transfers else ()
+        record = decision_record(
+            event=nxt.event,
+            deadline=nxt.deadline,
+            live=live,
+            squad=[p.element for p in team.picks],
+            lineup=best,
+            chip=transfer_chip_name or report.team_chip,
+            transfers=made,
+            transfers_sent=bool(transfer_result is not None and transfer_result.sent),
+            hit=report.hit,
+            my_scores=score_lineup(mine, best, positions, limits, report.team_chip),
+            opponent_scores=opponent,
+            buffer=BUFFER,
+            chosen=rec.best,
+            max_expected=rec.max_expected,
+            before=before,
+            points=nxt.sim.points,
+            report=report,
+            opponent={"name": them.name, "captains": them.captains, "chips": them.chips},
+        )
+    except Exception as e:  # noqa: BLE001 - optional by design
+        say(f"Decision record not built ({type(e).__name__}: {e}); the run is unaffected.")
     return RunResult(
         event=nxt.event,
         deadline=nxt.deadline,
@@ -457,6 +484,7 @@ def run_gameweek(
         transfer_error=transfer_error,
         chip=transfer_chip_name or play_chip,
         report=report,
+        record=record,
     )
 
 

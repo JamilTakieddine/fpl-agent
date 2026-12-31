@@ -36,7 +36,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from fpl_agent.data.calendar import Calendar
-from fpl_agent.data.lineups import predict_all, window_events
+from fpl_agent.data.lineups import history_events, predict_all
 from fpl_agent.data.models import Bootstrap, ChipPlay, EntryPicks, Fixture, Player, PositionCode
 from fpl_agent.data.odds_store import FileOddsStore, usable_saved_odds
 from fpl_agent.data.opponent import captain_history, chips_remaining, current_squad
@@ -215,7 +215,7 @@ def run(
     records, expected = [], {}
     for gw in gws:
         case = build_case(season, gw)
-        snaps = {g: s for g in window_events(gw) + [gw] if (s := snapshots.load(g)) is not None}
+        snaps = {g: s for g in history_events(gw) + [gw] if (s := snapshots.load(g)) is not None}
         players = with_flags(case.bootstrap.elements, snaps.get(gw))
         bootstrap = case.bootstrap.model_copy(update={"elements": players})
         preds = predict_all(players, case.calendar, case.lives, gw, snaps)

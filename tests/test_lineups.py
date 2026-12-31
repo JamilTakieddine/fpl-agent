@@ -1,6 +1,7 @@
 # Predicted-lineup baseline: availability from FPL flags, per-match role history (doubles, blanks,
-# transfers), shrinkage, surprise non-starts (keepers separately), the starter top-up, and request
-# count; no network.
+# transfers), shrinkage, surprise non-starts (keepers separately), the GW16-review corrections
+# (surprise non-starters coming on, doubtful flags, the first match back: D60-D62), the starter
+# top-up, and request count; no network.
 
 from __future__ import annotations
 
@@ -8,10 +9,12 @@ from typing import Any
 
 import pytest
 
+from fpl_agent.data import lineups
 from fpl_agent.data.calendar import build_calendar
 from fpl_agent.data.client import API, FplClient
 from fpl_agent.data.lineups import (
     GOALKEEPER_SURPRISE_NON_START,
+    SURPRISE_CAMEO_SHARE,
     SURPRISE_NON_START,
     LineupPrediction,
     RoleHistory,
@@ -129,7 +132,8 @@ def test_ever_present_starter_still_has_surprise_risk(bootstrap_json: Any) -> No
     midfielder = player(bootstrap_json, element_type=3)
     p = predict(midfielder, RoleHistory(6, 6, 0), prior_start_rate=1.0)
     assert p.p_start == pytest.approx(1 - SURPRISE_NON_START)
-    assert p.p_no_minutes == pytest.approx(SURPRISE_NON_START)
+    # Of the starts the surprise removes, the D60 share come on from the bench instead.
+    assert p.p_no_minutes == pytest.approx(SURPRISE_NON_START * (1 - SURPRISE_CAMEO_SHARE[3]))
 
 
 def test_ever_present_keeper_has_the_smaller_keeper_risk(bootstrap_json: Any) -> None:
@@ -145,7 +149,12 @@ def test_one_match_is_shrunk_towards_season_rate(bootstrap_json: Any) -> None:
     assert p.p_start == pytest.approx(0.5 * (1 - SURPRISE_NON_START))
 
 
-def test_availability_scales_start_and_cameo(bootstrap_json: Any) -> None:
+def test_availability_scales_start_and_cameo(
+    bootstrap_json: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # With the doubtful correction (D61) neutral, a flag only scales; the next tests cover D61.
+    monkeypatch.setattr(lineups, "DOUBTFUL_START", 1.0)
+    monkeypatch.setattr(lineups, "DOUBTFUL_CAMEO", 0.0)
     doubtful = player(bootstrap_json, status="d", chance_of_playing_next_round=50)
     full = predict(player(bootstrap_json), RoleHistory(4, 2, 2), prior_start_rate=0.5)
     half = predict(doubtful, RoleHistory(4, 2, 2), prior_start_rate=0.5)
@@ -156,6 +165,74 @@ def test_availability_scales_start_and_cameo(bootstrap_json: Any) -> None:
 def test_unavailable_player_never_plays(bootstrap_json: Any) -> None:
     p = predict(player(bootstrap_json, status="i"), RoleHistory(5, 5, 0), prior_start_rate=1.0)
     assert (p.p_start, p.p_cameo, p.p_no_minutes) == (0.0, 0.0, 1.0)
+
+
+# --- GW16-review corrections (D60-D62) -------------------------------------------------------
+
+
+def test_surprise_non_starters_partly_come_on_as_subs(
+    bootstrap_json: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(lineups, "SURPRISE_CAMEO_SHARE", {1: 0.0, 3: 0.6})
+    mid = predict(player(bootstrap_json, element_type=3), RoleHistory(6, 6, 0), 1.0)
+    assert mid.p_start == pytest.approx(1 - SURPRISE_NON_START)
+    assert mid.p_cameo == pytest.approx(0.6 * SURPRISE_NON_START)
+    assert mid.p_no_minutes == pytest.approx(0.4 * SURPRISE_NON_START)
+    keeper = predict(player(bootstrap_json, element_type=1), RoleHistory(6, 6, 0), 1.0)
+    assert keeper.p_cameo == 0.0  # per position: a keeper's share is 0
+
+
+def test_doubtful_flag_moves_starts_to_the_bench(
+    bootstrap_json: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(lineups, "SURPRISE_CAMEO_SHARE", {})
+    monkeypatch.setattr(lineups, "DOUBTFUL_START", 0.5)
+    monkeypatch.setattr(lineups, "DOUBTFUL_CAMEO", 0.2)
+    start = 1 - SURPRISE_NON_START  # an ever-present midfielder's start rate
+    knock = player(bootstrap_json, element_type=3, status="d", chance_of_playing_next_round=75)
+    p = predict(knock, RoleHistory(4, 4, 0), prior_start_rate=1.0)
+    assert p.p_start == pytest.approx(0.75 * start * 0.5)
+    assert p.p_cameo == pytest.approx(0.75 * start * 0.2)
+    fit = predict(player(bootstrap_json, element_type=3), RoleHistory(4, 4, 0), 1.0)
+    assert fit.p_start == pytest.approx(start)  # no flag: untouched
+    assert fit.p_cameo == 0.0
+    out = player(bootstrap_json, status="i", chance_of_playing_next_round=0)
+    assert predict(out, RoleHistory(4, 4, 0), 1.0).p_no_minutes == 1.0  # out: still out
+
+
+def test_start_and_cameo_never_exceed_availability(
+    bootstrap_json: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(lineups, "DOUBTFUL_START", 1.0)
+    monkeypatch.setattr(lineups, "DOUBTFUL_CAMEO", 1.0)
+    knock = player(bootstrap_json, element_type=3, status="d", chance_of_playing_next_round=50)
+    p = predict(knock, RoleHistory(4, 4, 0), prior_start_rate=1.0)
+    assert p.p_start + p.p_cameo == pytest.approx(0.5)
+
+
+def test_first_match_back_uses_the_role_before_the_injury(
+    bootstrap_json: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(lineups, "SURPRISE_CAMEO_SHARE", {})
+    monkeypatch.setattr(lineups, "DOUBTFUL_START", 1.0)
+    monkeypatch.setattr(lineups, "DOUBTFUL_CAMEO", 0.0)
+    monkeypatch.setattr(lineups, "RETURN_START", 0.5)
+    monkeypatch.setattr(lineups, "RETURN_CAMEO", 0.3)
+    keep = 1 - SURPRISE_NON_START
+    mid = player(bootstrap_json, element_type=3)
+    out_all_window = RoleHistory(0, 0, 0, excused=2)
+    monkeypatch.setattr(lineups, "RETURN_RULE", False)
+    assert predict(mid, out_all_window, 0.8).p_start == pytest.approx(0.8 * keep)  # rule off
+    monkeypatch.setattr(lineups, "RETURN_RULE", True)
+    back = predict(mid, out_all_window, prior_start_rate=0.8)
+    assert back.p_start == pytest.approx(0.8 * 0.5 * keep)
+    assert back.p_cameo == pytest.approx(0.3)
+    # Still flagged: the doubtful rule (D61) covers him, not this one.
+    knock = player(bootstrap_json, element_type=3, status="d", chance_of_playing_next_round=75)
+    assert predict(knock, out_all_window, 0.8).p_start == pytest.approx(0.75 * 0.8 * keep)
+    # He played a match in the window: not his first match back.
+    played = predict(mid, RoleHistory(1, 1, 0, excused=1), prior_start_rate=0.8)
+    assert played.p_start == pytest.approx((1 + 0.8) / 2 * keep)
 
 
 def test_window_events_clips_at_season_start() -> None:
