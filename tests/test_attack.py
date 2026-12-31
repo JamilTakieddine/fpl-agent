@@ -1,6 +1,6 @@
 # Phase 2 step 3: attacking events (scorers on the pitch weighted by xG, assists by adjusted xA,
 # own goals, goal timing vs substitutions) and the per-90 rates with shrinkage and position
-# factors; synthetic matches, no network.
+# factors, including the goals finishing factor (D65); synthetic matches, no network.
 
 from __future__ import annotations
 
@@ -10,11 +10,14 @@ import numpy as np
 import pytest
 
 from fpl_agent.data.models import Bootstrap, Fixture, Player
+from fpl_agent.model import attack
 from fpl_agent.model.attack import (
     PRIOR_MINUTES,
+    XG_FACTOR_PRIOR,
     AttackRates,
     AttackSamples,
     attack_rates,
+    goals_factor,
     simulate_attack,
 )
 from fpl_agent.model.minutes import MinutesSamples
@@ -39,7 +42,9 @@ def minutes_rows(rows: list[tuple[int, int, int]]) -> MinutesSamples:
 def rates(
     xg: dict[int, float], xa: dict[int, float], og: float = 0.0, ar: float = 1.0
 ) -> AttackRates:
-    return AttackRates(xg90=xg, xa90=xa, own_goal_share=og, assist_rate=ar, xa_factor={})
+    return AttackRates(
+        xg90=xg, xa90=xa, own_goal_share=og, assist_rate=ar, xa_factor={}, xg_factor={}
+    )
 
 
 def run(
@@ -110,7 +115,15 @@ def test_seeded_runs_are_reproducible() -> None:
 
 
 def make(
-    base: Player, pid: int, et: int, mins: int, xg: float, xa: float, a: int, og: int = 0
+    base: Player,
+    pid: int,
+    et: int,
+    mins: int,
+    xg: float,
+    xa: float,
+    a: int,
+    og: int = 0,
+    g: int = 0,
 ) -> Player:
     return base.model_copy(
         update={
@@ -121,6 +134,7 @@ def make(
             "expected_assists": xa,
             "assists": a,
             "own_goals": og,
+            "goals_scored": g,
         }
     )
 
@@ -143,7 +157,9 @@ def test_small_samples_are_shrunk_towards_the_position(base: Player) -> None:
     raw_cameo = 0.3 / (20 / 90)
     assert r.xg90[2] < raw_cameo / 2  # pulled strongly towards the position mean
     assert r.xg90[1] == pytest.approx(
-        (5.0 + (5.3 / (920 / 90)) * PRIOR_MINUTES / 90) / ((900 + PRIOR_MINUTES) / 90)
+        (5.0 + (5.3 / (920 / 90)) * PRIOR_MINUTES / 90)
+        / ((900 + PRIOR_MINUTES) / 90)
+        * r.xg_factor[4]
     )
 
 
@@ -153,6 +169,31 @@ def test_xa_is_scaled_by_the_positions_fpl_assist_ratio(base: Player) -> None:
     r = attack_rates([fwd, mid], [played(3, 2)])
     assert r.xa_factor == {4: pytest.approx(3.0), 3: pytest.approx(1.0)}
     assert r.xa90[1] / r.xa90[2] == pytest.approx(3.0 * 1.0 / (1.0 * 2.0))
+
+
+def test_goals_factor_blends_this_season_with_the_last(
+    base: Player, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    defs = [make(base, 1, 2, 900, 6.0, 0.0, 0, g=3), make(base, 2, 2, 900, 4.0, 0.0, 0, g=2)]
+    prior = XG_FACTOR_PRIOR[2]
+    for strength, expected in [
+        (None, 1.0),  # plain xG (D20)
+        (0.0, 0.5),  # this season only: 5 goals from 10 xG
+        (10.0, (5 + prior * 10) / 20),  # the prior is worth 10 xG
+        (float("inf"), prior),  # last season only
+    ]:
+        monkeypatch.setattr(attack, "XG_PRIOR_STRENGTH", strength)
+        assert goals_factor(2, defs) == pytest.approx(expected)
+
+
+def test_a_defenders_goal_threat_is_scaled_against_a_forwards(
+    base: Player, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(attack, "XG_PRIOR_STRENGTH", float("inf"))
+    d, f = make(base, 1, 2, 900, 3.0, 0.0, 0), make(base, 2, 4, 900, 3.0, 0.0, 0)
+    r = attack_rates([d, f], [played(2, 1)])
+    # Same xG; only the relative factor matters, since the odds fix the team's goals.
+    assert r.xg90[1] / r.xg90[2] == pytest.approx(XG_FACTOR_PRIOR[2] / XG_FACTOR_PRIOR[4])
 
 
 def test_event_rates_from_season_data(base: Player) -> None:

@@ -15,14 +15,19 @@ one chance in a 20-minute cameo isn't treated as elite. xA is multiplied by a pe
 penalties won). In 2026/27 so far: FWD x3.08, MID x1.30, DEF x1.22 (GK x3.03 rests on one assist
 and is noise, but keepers' xA is ~0). Only the RELATIVE factors matter for who assists, since
 assist_rate fixes how many assists happen; forwards come out ~x2.4 relative to midfielders.
-Goals use plain xG: the goals-vs-xG gaps look like finishing noise, while the assist gap comes
-from FPL's rules.
+Goals: xG times a per-position finishing factor (D65). D20 used plain xG, reading the goals-vs-xG
+gaps as finishing noise, but defenders score clearly below their xG two seasons running (2025/26:
+0.76, this season 0.64 at GW18; midfielders and forwards ~0.9-1.0), so plain xG gave defenders too
+many of their team's goals and attackers too few. The factor is FPL goals / xG by position, this
+season's blended with last season's (XG_FACTOR_PRIOR, worth XG_PRIOR_STRENGTH xG of evidence).
+As with assists, only the relative factors matter: the odds fix how many goals a team scores.
 
 Vectorised over simulations; the Python loop runs over "goal number g" per team (a handful).
 """
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 
@@ -36,6 +41,11 @@ from fpl_agent.model.scoreline import ScoreSamples
 PRIOR_MINUTES = 270.0  # three full matches of position-average output
 DEFAULT_OWN_GOAL_SHARE = 0.05  # before any match has been played
 DEFAULT_ASSIST_RATE = 0.9
+# D65: FPL goals / xG by element_type in 2025/26 (all 38 gameweeks; keepers have no xG to speak of).
+XG_FACTOR_PRIOR: dict[int, float] = {1: 1.0, 2: 0.757, 3: 0.981, 4: 0.981}
+# How much xG of evidence the prior is worth: None = plain xG (D20), 0 = this season only,
+# math.inf = last season only (D65's fit chose this; refresh the prior each summer).
+XG_PRIOR_STRENGTH: float | None = math.inf
 
 
 @dataclass(frozen=True)
@@ -47,11 +57,25 @@ class AttackRates:
     own_goal_share: float  # own goals / all team goals
     assist_rate: float  # FPL assists / goals that aren't own goals
     xa_factor: dict[int, float]  # element_type -> FPL assists / xA
+    xg_factor: dict[int, float]  # element_type -> finishing factor applied to xg90 (D65)
 
 
 def _per_90(total: float, minutes: int, position_mean: float) -> float:
     """Shrink a player's per-90 rate towards his position mean by PRIOR_MINUTES."""
     return (total + position_mean * PRIOR_MINUTES / 90) / ((minutes + PRIOR_MINUTES) / 90)
+
+
+def goals_factor(element_type: int, players: list[Player]) -> float:
+    """FPL goals / xG for one position, this season's blended with last season's (D65)."""
+    if XG_PRIOR_STRENGTH is None:
+        return 1.0
+    prior = XG_FACTOR_PRIOR.get(element_type, 1.0)
+    if math.isinf(XG_PRIOR_STRENGTH):
+        return prior
+    goals = sum(p.goals_scored for p in players)
+    xg = sum(float(p.expected_goals) for p in players)
+    total = xg + XG_PRIOR_STRENGTH
+    return (goals + prior * XG_PRIOR_STRENGTH) / total if total > 0 else prior
 
 
 def attack_rates(players: list[Player], fixtures: list[Fixture]) -> AttackRates:
@@ -70,6 +94,8 @@ def attack_rates(players: list[Player], fixtures: list[Fixture]) -> AttackRates:
         xa = sum(p.expected_assists for p in ps)
         xa_factor[et] = sum(p.assists for p in ps) / xa if xa > 0 else 1.0
 
+    xg_factor = {et: goals_factor(et, ps) for et, ps in by_pos.items()}
+
     team_goals = sum((f.team_h_score or 0) + (f.team_a_score or 0) for f in fixtures if f.finished)
     own = sum(p.own_goals for p in players)
     assists = sum(p.assists for p in players)
@@ -80,7 +106,11 @@ def attack_rates(players: list[Player], fixtures: list[Fixture]) -> AttackRates:
         own_share, assist_rate = DEFAULT_OWN_GOAL_SHARE, DEFAULT_ASSIST_RATE
 
     return AttackRates(
-        xg90={p.id: _per_90(p.expected_goals, p.minutes, xg_mean[p.element_type]) for p in players},
+        xg90={
+            p.id: _per_90(p.expected_goals, p.minutes, xg_mean[p.element_type])
+            * xg_factor[p.element_type]
+            for p in players
+        },
         xa90={
             p.id: _per_90(p.expected_assists, p.minutes, xa_mean[p.element_type])
             * xa_factor[p.element_type]
@@ -89,6 +119,7 @@ def attack_rates(players: list[Player], fixtures: list[Fixture]) -> AttackRates:
         own_goal_share=own_share,
         assist_rate=assist_rate,
         xa_factor=xa_factor,
+        xg_factor=xg_factor,
     )
 
 

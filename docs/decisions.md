@@ -682,7 +682,7 @@ FWD **1.02** (total 10.97), against actual averages of 1.00 / 4.29 / 4.69 / 1.02
 
 ## D20. Attacking events: scorers weighted by xG among players on the pitch, assists by position-adjusted xA
 
-*Phase 2 step 3, 2026-09-28*
+*Phase 2 step 3, 2026-09-28. Goals now carry a per-position finishing factor: D65.*
 
 **Context.** Real GW1–5 data:
 - Own goals are **5.0%** of team goals (7 of 141).
@@ -2876,6 +2876,42 @@ per check. *A database:* one JSON file per run is enough.
 
 **Consequences.** About 13 MB a season in the bucket. That's an exception to D45 ("nothing grows with use"): small,
 and the point is to keep it. `RunResult.record`; `run.write_decision_record`; `tests/test_decisions.py`.
+
+## D65. Goals: a per-position finishing factor on xG (defenders score below their xG)
+
+*2026-12-31. GW16 review, fix (e). Built and tested at the user's request; adopted by the agreed rule (no points
+lost). Supersedes D20's "goals use plain xG".*
+
+**Context.** The component rebuild (GW6–18, 8,806 player-weeks, every component checked against FPL's own points)
+found one component off: defenders expected to feature were given 0.304 goal points a week and scored 0.174 (−0.130
+± 0.061). FPL goals ÷ xG by position: defenders 0.64 this season and 0.76 in 2025/26 (137 from 181 xG, about ± 0.07);
+midfielders and forwards 0.90–0.98. D20 read such gaps as finishing noise; two seasons say defenders' isn't. The
+odds fix each team's goals, so plain xG gave defenders too many of them and attackers too few.
+
+**Decision.** `attack.goals_factor`: each player's xG weight for "who scored" is multiplied by his position's FPL
+goals ÷ xG. `XG_FACTOR_PRIOR` holds 2025/26's values (defenders 0.757, midfielders and forwards 0.981); the blend
+with this season's (`XG_PRIOR_STRENGTH`, worth that many xG) was fitted, and the fit weeks chose last season's alone
+(`math.inf`). Only the relative factors matter. Effect, GW6–18: defenders expected to feature −0.06 points a week,
+midfielders +0.03, forwards +0.05; Gabriel −0.15 to −0.29 in his captain weeks, Haaland about +0.11.
+
+**Evidence.** Seven versions rebuilt (`data/cache/validation/gw16_review/e_rebuild.py`, `e_score.py`):
+- *Fit weeks GW6–12* (chose the version): Poisson deviance against real goals, summed, vs plain xG: last season's
+  factor −6.3 (± 4.6), blends −5.2 to −5.7, this season only −2.7 (± 5.1).
+- *Unseen GW13–18:* last season's factor −4.1 (± 4.4); every version −4.1 to −5.0. Defenders' real ÷ expected goals
+  0.65 → 0.80, forwards 1.15 → 1.11 (both still lean the same way, less). Better at every outfield position.
+- *Lineup back-test (D47, GW6–18, 143 team-weeks), against (a)–(c) on the same simulations:* +0.18 real points per
+  team-week (95% −0.17 to +0.53); 16 lineups changed, +26 points in all; 4 H2H results changed, +4 league points.
+  Agent vs managers −0.17 → +0.01. Your team: 2 captains changed (GW10 Triple Captain Gabriel → Haaland, −12; GW17
+  Gabriel → Haaland, +8), no result changed.
+
+**Alternatives rejected.** *Plain xG (D20):* defenders' goals measurably overstated, two seasons running. *This
+season only:* noisiest early in a season (about 10 defender goals by GW3), the weakest on the fit weeks. *A blend
+(K = 100 or 200):* within noise of last season's alone; kept in the code for a later refit. *Scale defenders' total
+goal points instead:* the odds already fix team goals; the factor moves them between players without changing the
+total.
+
+**Consequences.** `fpl_agent/model/attack.py`; `tests/test_attack.py`. `XG_FACTOR_PRIOR` needs refreshing each summer
+from the season just ended (`docs/maintenance.md`). Deploy after the GW19 deadline.
 
 ## Findings
 
