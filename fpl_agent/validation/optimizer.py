@@ -82,7 +82,7 @@ class TeamWeek:
     actual_xp: float  # expected points in the pre-deadline simulation
     ours_xp: float
     max_xp_xp: float
-    actual_p_win: float  # predicted, against the modelled opponent
+    actual_p_win: float  # predicted, against the modelled opponent, chip and hits counted (D66)
     ours_p_win: float
     actual_captain: int  # real points of whoever wore the armband
     ours_captain: int
@@ -116,6 +116,13 @@ def armband_points(lineup: Lineup, live: Mapping[int, tuple[int, bool]]) -> int:
     played = {p: v[1] for p, v in live.items()}
     worn = [p for p, m in multipliers(lineup, played).items() if m > 1]
     return live.get(worn[0], (0, False))[0] if worn else 0
+
+
+def match_p_win(scores: NDArray[np.int64], opponent: NDArray[np.int64], hits: int) -> float:
+    """The predicted chance of winning the real match: the lineup's simulated points WITH the
+    manager's chip (`scores` from score_lineup(..., chip)), minus his hits, against the modelled
+    opponent. The real result counts both, so the prediction must too (D66)."""
+    return float(((scores - hits) > opponent).mean())
 
 
 def outcome(me: int, them: int) -> str:
@@ -294,8 +301,12 @@ def run(
                     actual_xp=theirs.expected,
                     ours_xp=rec.best.expected,
                     max_xp_xp=rec.max_expected.expected,
-                    actual_p_win=theirs.p_win,
-                    ours_p_win=rec.best.p_win,
+                    actual_p_win=match_p_win(
+                        score_lineup(mine, actual, positions, limits, chip), opp_vec, hits
+                    ),
+                    ours_p_win=match_p_win(
+                        score_lineup(mine, ours, positions, limits, chip), opp_vec, hits
+                    ),
                     actual_captain=armband_points(actual, live),
                     ours_captain=armband_points(ours, live),
                     same_xi=set(ours.starters) == set(actual.starters),

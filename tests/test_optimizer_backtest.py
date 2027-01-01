@@ -1,6 +1,7 @@
 # Phase 3 part 7: the optimizer back-test's pure parts - real scoring of a team sheet (the real FPL
 # cases must reproduce their official points, hits included), H2H outcomes, paired statistics, the
-# summary and both writers; synthetic records, no network and no simulation.
+# summary and both writers, and the predicted match win chance counting chips and hits;
+# synthetic records and score arrays, no network and no simulation.
 
 from __future__ import annotations
 
@@ -8,6 +9,7 @@ import json
 from dataclasses import replace
 from typing import Any
 
+import numpy as np
 import pytest
 
 from fpl_agent.data.models import Bootstrap, PositionCode
@@ -15,6 +17,7 @@ from fpl_agent.optimize.rules import Limits, Lineup
 from fpl_agent.validation.optimizer import (
     TeamWeek,
     armband_points,
+    match_p_win,
     outcome,
     paired,
     real_points,
@@ -53,6 +56,13 @@ def test_real_scoring_reproduces_official_points(case: dict[str, Any], limits: L
     assert real_points(lineup, live, pos, limits, chip, hits=0) == case["official_points"]
     assert real_points(lineup, live, pos, limits, chip, hits=4) == case["official_points"] - 4
     assert armband_points(lineup, live) >= 0
+
+
+def test_the_match_win_chance_counts_the_hit() -> None:
+    mine = np.array([50, 52, 54, 60])  # with the chip already in (score_lineup(..., chip))
+    them = np.array([49, 49, 49, 49])
+    assert match_p_win(mine, them, 0) == 1.0
+    assert match_p_win(mine, them, 4) == 0.5  # 46, 48 lose; 50, 56 win; a draw isn't a win
 
 
 def test_outcome_and_paired_statistics() -> None:

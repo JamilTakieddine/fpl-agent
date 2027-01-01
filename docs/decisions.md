@@ -2913,6 +2913,44 @@ total.
 **Consequences.** `fpl_agent/model/attack.py`; `tests/test_attack.py`. `XG_FACTOR_PRIOR` needs refreshing each summer
 from the season just ended (`docs/maintenance.md`). Deploy after the GW19 deadline.
 
+## D66. The back-test's win chances count the manager's chip and hits; the win chances themselves stay as they are
+
+*2027-01-01. GW16 review, win-chance calibration. Decided with the user.*
+
+**Context.** The D47 back-test suggested the agent's win chances were too cautious: lineups given 55–70% won 71%,
+and a recalibration fit (logit of the real result on the logit of the prediction) had slope 1.81 ± 0.68 (1 = right).
+Live, you won all 12 of GW7–18 at chances implying 8.8 wins. Diagnosis (`data/cache/validation/winchance/`: every
+team-week GW6–18 rebuilt with the current code, each manager's own lineup scored against the modelled opponent):
+- **A back-test flaw.** The predicted chance left out the manager's chip and hits, which the real result counts.
+  Counted, the slope is 1.54 ± 0.60: no longer clearly different from 1.
+- **Each side's score is calibrated** (no-chip, no-hit weeks, 118 H2H team-weeks): yours +1.5 ± 2.3 points against
+  the prediction, the opponent's +2.6 ± 2.6; the spread is right (z-scores' sd 0.95 and 0.98).
+- **The two scores' correlation: no gap (Q20, answered).** Counted once per match (65 H2H matches), the real
+  correlation of the two scores' surprises is 0.16 (95% −0.09 to 0.39); the simulation gives 0.33 with the opponent
+  as modelled and 0.32 with his real lineup and captain (`winchance/oracle.py`). So guessing the opponent's team adds
+  no correlation, and the real value is consistent with the simulated one. (A first pass counted every match from
+  both sides and read 0.11, −0.07 to 0.28: too narrow an interval.)
+- **Intervals in this entry count each H2H match twice** (once from each side), except the one above: with each
+  match once they are about 1.4× wider. So even the first slope, 1.81, was not clearly different from 1.
+- **Your 13-0 (GW6–18):** predicted 72% a week on average (about 9.4 wins); your scores +2.9 ± 8.3 a week against
+  the prediction, your opponents' −1.6 ± 6.8. No evidence the model underrates your team; the rest is luck.
+
+**Decision.** `validation.optimizer.match_p_win`: both back-test win chances now count the chip and hits. The expected
+points beside them stay chip-free, as the lineup is chosen before the chip (D43). The agent's win chances are not
+recalibrated: after the fix there's no clear evidence they're off. Q20 (the score correlation) was checked and needs no change.
+
+**Alternatives rejected.** *Recalibrate the reported chances (stretch them by the fitted slope):* the slope isn't
+clearly different from 1 once chips count, and a uniform stretch wouldn't change any lineup choice (they're compared
+against the same opponent). *Leave the back-test as it was:* it misreports every
+chip week.
+
+**Verified** on a full back-test run with the fix (`winchance/bt_d66/`, current code, 143 team-weeks): the managers'
+own lineups, each match once (78), predicted 53.7% and won 52.6%, slope 1.45 ± 0.82; the agent's lineups predicted
+52.9% and won 51.0% (it picks the lineups that look best, so a little optimism is expected).
+
+**Consequences.** Only the validation code changes; the live agent is untouched. Back-tests from here on report the
+fairer chances (earlier reports' calibration lines read too cautious by the chip effect).
+
 ## Findings
 
 *Phase 0 first successful run, 2026-09-24*
@@ -3131,3 +3169,9 @@ could be. In GW14 the six-week comparison found no real loss. Recommendation: fi
 
 **Q19. A player who can't play may be named in the XI.** *(2026-12-04, E.Le Fée in GW14's test run.)* **Answered by
 D59 (2026-12-14):** ties now go to the XI whose starters play.
+
+**Q20. Does the opponent model overstate how much the opponent's team overlaps yours?** *(2027-01-01, D66.)*
+**Answered, same day: no.** A first pass, counting each match twice, read the real correlation of the two H2H scores
+as 0.11 against a simulated 0.31. Counted once per match (65 matches, GW6–18), it is 0.16 (95% −0.09 to 0.39),
+consistent with the simulation: 0.33 with the opponent as modelled, 0.32 with his real lineup and captain. Real XIs
+share 2.2 starters per match and the captain 42% of the time. No change.
